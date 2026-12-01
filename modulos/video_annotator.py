@@ -338,7 +338,8 @@ class VideoAnnotator(QMainWindow):
 
         # Layout lateral de botões
         button_frame = QFrame()
-        button_frame.setFixedWidth(50)
+        button_frame.setFixedWidth(64)
+        button_frame.setMinimumWidth(64)
         button_layout = QVBoxLayout(button_frame)
         for btn in self._toolbar_buttons:
             button_layout.addWidget(btn)
@@ -1457,8 +1458,25 @@ class VideoAnnotator(QMainWindow):
             self.toggle_button.setStyleSheet(self._get_button_style())
             self.set_status_message("continuous_detection_off")
 
+    def _has_media_loaded(self):
+        """True se há imagem/frame exibido (vídeo, foto, dataset ou câmera ao vivo)."""
+        pix = getattr(self.video_label, "_pixmap", None)
+        if pix is not None and not pix.isNull():
+            return True
+        return bool(self.live_mode and self.cap is not None and self.cap.isOpened()
+                    and self.current_frame is not None)
+
     def enable_manual_annotation(self):
         """Ativa/desativa modo de anotação manual (bounding boxes)."""
+        # Só permite ATIVAR a anotação manual se houver mídia carregada
+        if not self.video_label.drawing_enabled and not self._has_media_loaded():
+            self.annotate_button.setStyleSheet(self._get_button_style())
+            QMessageBox.warning(
+                self, self.texts["warning"],
+                self.texts.get("no_media_loaded",
+                               "Carregue um vídeo ou imagem antes de anotar."))
+            return
+
         if self.hover_segmentation_mode:
             self.toggle_hover_segmentation()
 

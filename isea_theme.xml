@@ -1,0 +1,56 @@
+<theme>
+    <!-- Tema Claro (Light Mode) -->
+    <light>
+        <background>#FAFCFD</background>
+        <foreground>#37474F</foreground>
+        <primary>#0288D1</primary>
+        <primary_foreground>#FFFFFF</primary_foreground>
+        <secondary>#E1F5FE</secondary>
+        <secondary_foreground>#0277BD</secondary_foreground>
+        <accent>#E1F5FE</accent>
+        <accent_foreground>#0277BD</accent_foreground>
+        <muted>#F5FAFC</muted>
+        <muted_foreground>#78909C</muted_foreground>
+        <destructive>#E53935</destructive>
+        <destructive_foreground>#FFFFFF</destructive_foreground>
+        <border>#D6EAF8</border>
+        <input>#D6EAF8</input>
+        <ring>#0288D1</ring>
+        <radius>6px</radius>
+        <font_family>Segoe UI</font_family>
+        <!-- Tokens que faltavam -->
+        <spacing>4px</spacing>
+        <card>#FFFFFF</card>
+        <card_foreground>#37474F</card_foreground>
+        <popover>#FFFFFF</popover>
+        <popover_foreground>#37474F</popover_foreground>
+    </light>
+
+    <!-- Tema Escuro (Dark Mode) -->
+    <dark>
+        <background>#1E1E1E</background>
+        <foreground>#ECEFF1</foreground>
+        <primary>#2A82DA</primary>
+        <primary_foreground>#FFFFFF</primary_foreground>
+        <secondary>#2D2D2D</secondary>
+        <secondary_foreground>#ECEFF1</secondary_foreground>
+        <accent>#4FC3F7</accent>
+        <accent_foreground>#1E1E1E</accent_foreground>
+        <muted>#2D2D2D</muted>
+        <muted_foreground>#90A4AE</muted_foreground>
+        <destructive>#EF5350</destructive>
+        <destructive_foreground>#FFFFFF</destructive_foreground>
+        <border>#444444</border>
+        <input>#444444</input>
+        <ring>#4FC3F7</ring>
+        <radius>6px</radius>
+        <font_family>Segoe UI</font_family>
+        <font_size>10</font_size>
+        <!-- Tokens que faltavam -->
+        <spacing>4px</spacing>
+        <card>#2D2D2D</card>
+        <card_foreground>#ECEFF1</card_foreground>
+        <popover>#2D2D2D</popover>
+        <popover_foreground>#ECEFF1</popover_foreground>
+    </dark>
+</theme>

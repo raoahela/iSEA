@@ -170,6 +170,10 @@ class VideoLabel(QLabel):
         if not self.drawing_enabled and not self.hover_segmentation_enabled:
             return
 
+        # Sem imagem/vídeo carregado: nunca iniciar desenho
+        if self._pixmap is None or self._pixmap.isNull():
+            return
+
         if not video_rect.contains(pos):
             return
 

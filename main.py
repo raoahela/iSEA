@@ -8,6 +8,9 @@ from modulos.video_annotator import VideoAnnotator
 from PyQt6.QtGui import QIcon
 from ctypes import windll
 
+# 1. Importar o QtShadcn
+from qtshadcn import setTheme, setThemeMode
+
 def resource_path(relative_path):
     try:
         base_path = sys._MEIPASS
@@ -18,6 +21,12 @@ def resource_path(relative_path):
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     app.setWindowIcon(QIcon(resource_path("icons/iSEA_icon.png")))
+
+    # 2. Aplicar o tema ANTES de criar a janela principal
+    # Certifique-se de ter o arquivo 'isea_theme.xml' na raiz do projeto
+    setThemeMode("auto", save=False)  # "auto" | "light" | "dark"
+    setTheme(resource_path("isea_theme.xml"), save=False)
+
     try:
         myappid = 'isea.annotator.v1.0' 
         windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
@@ -26,4 +35,3 @@ if __name__ == "__main__":
     window = VideoAnnotator()
     window.show()
     sys.exit(app.exec())
-    

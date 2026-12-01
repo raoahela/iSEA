@@ -40,7 +40,7 @@ from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
                              QDialogButtonBox, QFileDialog, QGroupBox, QApplication,
                              QGridLayout, QScrollArea, QWidget, QListWidget, QListWidgetItem,
                              QLineEdit, QColorDialog)
-from PyQt6.QtGui import QImage, QPixmap, QColor, QIcon
+from PyQt6.QtGui import QImage, QPixmap, QColor, QIcon, QPainter, QPen, QFont
 
 from .translations import TEXTS
 
@@ -64,6 +64,45 @@ def _tc(name, lang="en"):
     if lang == "en":
         return PT_TO_EN.get(name, name)
     return EN_TO_PT.get(name, name)
+
+
+# =============================================================================
+# PROGRESS BAR HELPER (FIX: porcentagem cortada)
+# =============================================================================
+
+def _style_progress_bar(bar: QProgressBar):
+    """
+    Aplica estilo consistente a uma QProgressBar, garantindo que o texto
+    da porcentagem não seja cortado verticalmente.
+
+    Motivo: o tema global (isea_theme.xml) usa Segoe UI 10pt e radius 6px,
+    mas não define altura mínima nem padding vertical — o que comprime o
+    texto dentro do chunk no estilo padrão do Qt.
+
+    Solução: altura mínima explícita + alinhamento central + QSS local
+    com min-height reforçado e padding zero.
+    """
+    bar.setRange(0, 100)
+    bar.setMinimumHeight(28)
+    bar.setTextVisible(True)
+    bar.setFormat("%p%")
+    bar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    bar.setStyleSheet("""
+        QProgressBar {
+            min-height: 26px;
+            border: 1px solid #D6EAF8;
+            border-radius: 6px;
+            background-color: #F5FAFC;
+            text-align: center;
+            font-family: "Segoe UI";
+            font-size: 10pt;
+            padding: 0px;
+        }
+        QProgressBar::chunk {
+            background-color: #0288D1;
+            border-radius: 5px;
+        }
+    """)
 
 
 # =============================================================================
@@ -209,7 +248,6 @@ def balance_classes_by_augmentation(X_train, y_train, augment_factor=3, max_over
     counts = Counter(y_train)
     max_count = max(counts.values())
 
-    # Cap the target to avoid extreme oversampling
     target_count = min(max_count, int(min(counts.values()) * max_oversample_ratio))
     target_count = max(target_count, max_count)
 
@@ -220,11 +258,9 @@ def balance_classes_by_augmentation(X_train, y_train, augment_factor=3, max_over
         cls_images = [X_train[i] for i in cls_indices]
         cls_count = len(cls_images)
 
-        # Add originals
         X_balanced.extend(cls_images)
         y_balanced.extend([cls] * cls_count)
 
-        # Calculate how many augmented samples needed
         n_needed = target_count - cls_count
         if n_needed <= 0:
             continue
@@ -248,13 +284,6 @@ def balance_classes_by_augmentation(X_train, y_train, augment_factor=3, max_over
 class DeepFeatureExtractor:
     """
     Extracts 2048-dimensional features from InceptionV3 avg_pool layer.
-    These features represent what the network "sees" and are used for:
-    1. PCA visualization for user example selection
-    2. k-NN label expansion
-    3. Unsupervised clustering
-
-    CRITICAL: This is the SAME feature space the classifier will learn,
-    ensuring user selection is relevant to the model.
     """
     def __init__(self, device=None):
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -262,7 +291,6 @@ class DeepFeatureExtractor:
 
     def _setup_model(self):
         self.model = models.inception_v3(weights=models.Inception_V3_Weights.DEFAULT)
-        # Replace fc with Identity to get 2048-dim features from avg_pool
         self.model.fc = nn.Identity()
         self.model = self.model.to(self.device).eval()
 
@@ -275,7 +303,6 @@ class DeepFeatureExtractor:
         ])
 
     def extract(self, images, batch_size=32, progress_callback=None):
-        """Extract deep features from images."""
         features = []
         total = len(images)
         with torch.no_grad():
@@ -288,7 +315,6 @@ class DeepFeatureExtractor:
                     elif img.shape[2] == 4:
                         img = cv2.cvtColor(img, cv2.COLOR_RGBA2RGB)
                     elif img.shape[2] == 3 and isinstance(img, np.ndarray):
-                        # Assume BGR from OpenCV, convert to RGB
                         img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
                     tensors.append(self.preprocess(img))
 
@@ -303,7 +329,6 @@ class DeepFeatureExtractor:
         return np.array(features)
 
     def extract_single(self, img):
-        """Extract features from a single image."""
         return self.extract([img])[0]
 
 
@@ -312,11 +337,6 @@ class DeepFeatureExtractor:
 # =============================================================================
 
 class EntropyClassifier:
-    """
-    Classificador baseado em entropia com thresholds otimizados para S/F/R.
-    Usado como modelo baseline INDEPENDENTE — NÃO guia a seleção do CNN.
-    As 21 features manuais pertencem a este classificador, não ao CNN.
-    """
     def __init__(self, thresholds=(6.471, 6.980), class_names=None):
         self.thresholds = thresholds
         self.class_names = class_names or ["Sedimento", "Coral_Fragmento", "Recife_Coral"]
@@ -344,7 +364,6 @@ class EntropyClassifier:
         return labels
 
     def get_pseudo_labels(self, images=None, margin=0.25):
-        """Retorna pseudo-labels apenas para amostras com alta confiança."""
         if images is not None:
             self.compute_entropies(images)
         labels = np.full(len(self.entropies), -1, dtype=int)
@@ -410,13 +429,6 @@ class EntropyClassifier:
 # =============================================================================
 
 class ManualFeatureExtractor:
-    """
-    Extrai as 21 características manuais (entropia, brilho, textura, etc.)
-    Usadas APENAS para:
-    - Análise exploratória do EntropyClassifier
-    - Baseline independente
-    - NUNCA para guiar seleção de exemplos do CNN
-    """
     def __init__(self):
         pass
 
@@ -430,7 +442,6 @@ class ManualFeatureExtractor:
 
             h, w = gray.shape
 
-            # Entropia (replicada para peso)
             global_entropy = shannon_entropy(gray)
 
             if h > 64 and w > 64:
@@ -442,20 +453,17 @@ class ManualFeatureExtractor:
                 ent_small = global_entropy
                 ent_med = global_entropy
 
-            # Quadrantes
             q1 = gray[:h//2, :w//2]
             q2 = gray[:h//2, w//2:]
             q3 = gray[h//2:, :w//2]
             q4 = gray[h//2:, w//2:]
             quad_ents = [shannon_entropy(q) for q in [q1, q2, q3, q4] if q.size > 0]
 
-            # Gradiente
             sobelx = cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3)
             sobely = cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3)
             grad_mag = np.sqrt(sobelx**2 + sobely**2)
             grad_entropy = shannon_entropy((grad_mag / (grad_mag.max() + 1e-8) * 255).astype(np.uint8))
 
-            # Estatísticas
             mean_int = np.mean(gray)
             std_int = np.std(gray)
             hist = cv2.calcHist([gray], [0], None, [32], [0, 256]).flatten()
@@ -465,14 +473,12 @@ class ManualFeatureExtractor:
             p50 = np.searchsorted(cumhist, 0.50) * 8
             p75 = np.searchsorted(cumhist, 0.75) * 8
 
-            # GLCM
             glcm = graycomatrix(gray, distances=[1, 2], angles=[0, np.pi/4], 
                                levels=256, symmetric=True, normed=True)
             contrast = graycoprops(glcm, 'contrast').mean()
             homogeneity = graycoprops(glcm, 'homogeneity').mean()
             energy = graycoprops(glcm, 'energy').mean()
 
-            # Feature vector
             entropy_features = [global_entropy] * 4 + [ent_small, ent_med, grad_entropy]
             spatial_features = quad_ents + [np.mean(quad_ents), np.std(quad_ents)]
             intensity_features = [mean_int, std_int, p25, p50, p75]
@@ -499,15 +505,10 @@ class SemiAutoLabeler:
         self.language = language
 
     def set_deep_feature_extractor(self, extractor):
-        """Set the deep feature extractor for PCA and k-NN."""
         self.deep_feature_extractor = extractor
 
     def interactive_labeling_qt(self, images, image_names, pca_2d, n_classes, 
                                  class_names_list=None, parent_widget=None, language="en"):
-        """
-        INTERACTIVE labeling usando Qt Dialog.
-        pca_2d MUST be computed from DEEP FEATURES (InceptionV3), not manual features.
-        """
         if class_names_list is None:
             class_names_list = [f"Class_{i}" for i in range(n_classes)]
 
@@ -560,22 +561,15 @@ class SemiAutoLabeler:
         return selected
 
     def expand_labels_nearest_neighbors(self, images, n_neighbors=50):
-        """
-        Expand labels using k-NN in DEEP FEATURE space (not manual features).
-        This ensures expanded labels are consistent with what the CNN sees.
-        """
         if self.deep_feature_extractor is None:
             raise ValueError(_t("deep_feature_extractor_not_set", self.language))
 
-        # Extract deep features for ALL images
         print(_t("extracting_for_knn_expansion", self.language))
         deep_features = self.deep_feature_extractor.extract(images)
 
-        # Scale deep features
         scaler = StandardScaler()
         features_scaled = scaler.fit_transform(deep_features)
 
-        # Optional: reduce to 50 dims with PCA for k-NN efficiency
         n_components = min(50, features_scaled.shape[0], features_scaled.shape[1])
         if n_components < features_scaled.shape[1]:
             pca = PCA(n_components=n_components)
@@ -615,10 +609,6 @@ class SemiAutoLabeler:
         return new_labels
 
     def get_training_data(self, images, image_names):
-        """
-        Get labeled training data WITHOUT augmentation.
-        Augmentation is applied LATER, after train/val split.
-        """
         X_train, y_train, names_train = [], [], []
         for idx, label in self.labels.items():
             X_train.append(images[idx])
@@ -638,8 +628,6 @@ class SemiAutoLabeler:
 # =============================================================================
 
 class InteractiveLabelingDialog(QDialog):
-    """Dialog for interactive selection of training examples per class."""
-
     def __init__(self, images, image_names, pca_2d, class_name, class_id,
                  n_examples, parent=None, language="en"):
         super().__init__(parent)
@@ -653,7 +641,7 @@ class InteractiveLabelingDialog(QDialog):
         self.language = language
 
         self.setWindowTitle(_t("select_examples_title", self.language, _tc(class_name, self.language)))
-        self.resize(900, 700)
+        self.resize(1080, 780)
 
         self._build_ui()
         self._populate_grid()
@@ -693,6 +681,7 @@ class InteractiveLabelingDialog(QDialog):
         layout.addLayout(btn_layout)
 
     def _populate_grid(self):
+        cropper = CenterCropTo299(crop_ratio=0.85)
         n_cols = 6
         n_rows_grid = (len(self.images) + n_cols - 1) // n_cols
 
@@ -734,38 +723,122 @@ class InteractiveLabelingDialog(QDialog):
                     if idx in used:
                         break
 
+        # Miniaturas mostram a imagem INTEIRA (sem crop 299 -> sem zoom), mantendo proporção
+        THUMB_W, THUMB_H = 140, 105
+        PAD = 5  # espaço para a borda de seleção
+
         self.thumb_buttons = {}
+
+        class ClickableThumbnail(QWidget):
+            """Miniatura clicável. Pinta tudo no paintEvent (borda/overlay/selo),
+            pois QSS em QWidget customizado não desenha borda sem WA_StyledBackground."""
+            def __init__(self, idx, image_name, dialog_ref, parent=None):
+                super().__init__(parent)
+                self.idx = idx
+                self.image_name = image_name
+                self.dialog_ref = dialog_ref
+                self.is_checked = False
+                self._hover = False
+                self._pixmap = None
+
+                self.setFixedSize(THUMB_W + 2 * PAD, THUMB_H + 2 * PAD)
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+                self.setToolTip(str(image_name))
+
+            def set_pixmap(self, pixmap):
+                self._pixmap = pixmap
+                self.update()
+
+            def _update_style(self):
+                # mantido por compatibilidade com chamadas antigas
+                self.update()
+
+            def enterEvent(self, event):
+                self._hover = True
+                self.update()
+                super().enterEvent(event)
+
+            def leaveEvent(self, event):
+                self._hover = False
+                self.update()
+                super().leaveEvent(event)
+
+            def paintEvent(self, event):
+                p = QPainter(self)
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                rect = self.rect()
+                p.fillRect(rect, QColor("#1e1e1e"))
+
+                img_rect = rect.adjusted(PAD, PAD, -PAD, -PAD)
+                if self._pixmap is not None:
+                    x = img_rect.x() + (img_rect.width() - self._pixmap.width()) // 2
+                    y = img_rect.y() + (img_rect.height() - self._pixmap.height()) // 2
+                    p.drawPixmap(x, y, self._pixmap)
+
+                if self.is_checked:
+                    # Tinta + borda grossa + selo com a ordem de seleção
+                    p.fillRect(img_rect, QColor(231, 76, 60, 60))
+                    p.setPen(QPen(QColor("#e74c3c"), 5))
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.drawRect(rect.adjusted(2, 2, -3, -3))
+
+                    try:
+                        order = self.dialog_ref.selected_indices.index(self.idx) + 1
+                    except ValueError:
+                        order = None
+                    r = 12
+                    cx, cy = rect.right() - r - 6, rect.top() + r + 6
+                    p.setPen(QPen(QColor("white"), 2))
+                    p.setBrush(QColor("#e74c3c"))
+                    p.drawEllipse(cx - r, cy - r, 2 * r, 2 * r)
+                    font = QFont(p.font())
+                    font.setBold(True)
+                    font.setPixelSize(13)
+                    p.setFont(font)
+                    p.setPen(QColor("white"))
+                    p.drawText(cx - r, cy - r, 2 * r, 2 * r,
+                               Qt.AlignmentFlag.AlignCenter,
+                               str(order) if order is not None else "\u2713")
+                elif self._hover:
+                    p.setPen(QPen(QColor("#3498db"), 3))
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.drawRect(rect.adjusted(1, 1, -2, -2))
+                else:
+                    p.setPen(QPen(QColor("#555555"), 1))
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.drawRect(rect.adjusted(0, 0, -1, -1))
+                p.end()
+
+            def mousePressEvent(self, event):
+                if event.button() == Qt.MouseButton.LeftButton:
+                    self.is_checked = not self.is_checked
+                    self.update()
+                    self.dialog_ref._on_thumbnail_clicked(self)
+                super().mousePressEvent(event)
+
         for (row, col), idx in grid_to_idx.items():
             img = self.images[idx]
-            thumb = cv2.resize(img, (120, 120), interpolation=cv2.INTER_AREA)
-            thumb_rgb = thumb
 
-            h, w, ch = thumb_rgb.shape
-            bytes_per_line = ch * w
-            qt_image = QImage(thumb_rgb.data, w, h, bytes_per_line, QImage.Format.Format_RGB888)
+            if img.ndim == 2:
+                img = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
+            elif img.shape[2] == 4:
+                img = cv2.cvtColor(img, cv2.COLOR_RGBA2RGB)
+            if img.dtype != np.uint8:
+                img = np.clip(img, 0, 255).astype(np.uint8)
+
+            # Imagem inteira, redimensionada para caber em THUMB_W x THUMB_H (mantém proporção)
+            ih, iw = img.shape[:2]
+            scale = min(THUMB_W / iw, THUMB_H / ih)
+            nw, nh = max(1, int(round(iw * scale))), max(1, int(round(ih * scale)))
+            thumb = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
+
+            thumb = np.ascontiguousarray(thumb)
+            h, w, ch = thumb.shape
+            qt_image = QImage(thumb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
             pixmap = QPixmap.fromImage(qt_image)
 
-            btn = QPushButton()
-            btn.setFixedSize(130, 130)
-            btn.setIcon(QIcon(pixmap))
-            btn.setIconSize(QSize(120, 120))
-            btn.setProperty("image_idx", idx)
-            btn.setProperty("image_name", self.image_names[idx])
-            btn.setCheckable(True)
-            btn.setStyleSheet("""
-                QPushButton {
-                    border: 3px solid transparent;
-                    padding: 2px;
-                }
-                QPushButton:checked {
-                    border: 3px solid #e74c3c;
-                    background-color: #ffeaea;
-                }
-                QPushButton:hover {
-                    border: 3px solid #3498db;
-                }
-            """)
-            btn.clicked.connect(lambda checked, b=btn: self._on_thumbnail_clicked(b))
+            btn = ClickableThumbnail(idx, self.image_names[idx], self)
+            btn.set_pixmap(pixmap)
 
             self.grid_layout.addWidget(btn, row, col)
             self.thumb_buttons[idx] = btn
@@ -774,9 +847,11 @@ class InteractiveLabelingDialog(QDialog):
         if btn is None:
             return
 
-        idx = btn.property("image_idx")
+        # btn agora é um ClickableThumbnail, que usa .idx e .is_checked
+        idx = btn.idx
 
-        if btn.isChecked():
+        # O estado já foi invertido pelo evento mousePressEvent antes de chegar aqui
+        if btn.is_checked:
             if idx not in self.selected_indices:
                 self.selected_indices.append(idx)
         else:
@@ -784,7 +859,8 @@ class InteractiveLabelingDialog(QDialog):
                 self.selected_indices.remove(idx)
 
         count = len(self.selected_indices)
-        color = 'green' if count >= self.n_examples else 'red'
+        
+        # Atualiza o texto de instrução
         ready_text = _t("ready_to_finish", self.language) if count >= self.n_examples else _t("continue_selecting", self.language)
         self.instruction.setText(
             _t("click_images_select_examples", self.language, _tc(self.class_name, self.language)) + "<br>" +
@@ -793,7 +869,14 @@ class InteractiveLabelingDialog(QDialog):
             ready_text
         )
 
+        # Habilita o botão "Done" apenas quando atingir o mínimo
         self.done_btn.setEnabled(count >= self.n_examples)
+        self._refresh_thumbnails()
+
+    def _refresh_thumbnails(self):
+        """Repinta as miniaturas (atualiza o número de ordem dos selecionados)."""
+        for b in self.thumb_buttons.values():
+            b.update()
 
     def _auto_select(self):
         available = [i for i in range(len(self.images)) if i not in self.selected_indices]
@@ -813,10 +896,22 @@ class InteractiveLabelingDialog(QDialog):
                     if best not in self.selected_indices:
                         self.selected_indices.append(best)
                         if best in self.thumb_buttons:
-                            self.thumb_buttons[best].setChecked(True)
+                            # Atualiza o estado visual do widget customizado
+                            self.thumb_buttons[best].is_checked = True
+                            self.thumb_buttons[best]._update_style()
 
-        self._on_thumbnail_clicked(self.thumb_buttons.get(self.selected_indices[0]) 
-                                   if self.selected_indices else None)
+        # Atualiza a instrução e o botão "Done"
+        count = len(self.selected_indices)
+        ready_text = _t("ready_to_finish", self.language) if count >= self.n_examples else _t("continue_selecting", self.language)
+        self.instruction.setText(
+            _t("click_images_select_examples", self.language, _tc(self.class_name, self.language)) + "<br>" +
+            _t("selected_count", self.language, count, self.n_examples) + "<br>" +
+            "<i>" + _t("pca_deep_features_hint", self.language) + "</i><br>" +
+            ready_text
+        )
+        self.done_btn.setEnabled(count >= self.n_examples)
+        self._refresh_thumbnails()
+
 
 
 # =============================================================================
@@ -851,13 +946,6 @@ class FastImageDataset(Dataset):
 # =============================================================================
 
 class FastInceptionV3Classifier:
-    """
-    Revised InceptionV3 classifier with:
-    - Proper train/val/test split BEFORE augmentation
-    - 2-phase training: 5 epochs frozen + 8 epochs fine-tune
-    - Early stopping with patience
-    - Only Mixed_7b + Mixed_7c unfrozen for fine-tuning
-    """
     def __init__(self, n_classes, device=None, language="en"):
         self.n_classes = n_classes
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -865,7 +953,6 @@ class FastInceptionV3Classifier:
         self.best_val_acc = 0.0
         self.language = language
 
-        # Transforms (no resize - images already 299x299)
         self.train_transform = transforms.Compose([
             transforms.ToPILImage(),
             transforms.RandomHorizontalFlip(0.5),
@@ -884,7 +971,6 @@ class FastInceptionV3Classifier:
         self.scaler = GradScaler() if torch.cuda.is_available() else None
 
     def _build_model(self, freeze_backbone=True):
-        """Build model with optional backbone freezing."""
         self.model = models.inception_v3(weights=models.Inception_V3_Weights.DEFAULT)
 
         if freeze_backbone:
@@ -893,15 +979,12 @@ class FastInceptionV3Classifier:
                 param.requires_grad = False
         else:
             print(_t("unfreezing_layers", self.language))
-            # Start frozen
             for param in self.model.parameters():
                 param.requires_grad = False
-            # Only unfreeze the LAST TWO blocks (not 7a)
             for param in self.model.Mixed_7c.parameters():
                 param.requires_grad = True
             for param in self.model.Mixed_7b.parameters():
                 param.requires_grad = True
-            # Keep 7a frozen - too early in network for few data
 
         num_ftrs = self.model.fc.in_features
         self.model.fc = nn.Linear(num_ftrs, self.n_classes)
@@ -909,7 +992,6 @@ class FastInceptionV3Classifier:
 
     def train_phase(self, X_train, y_train, X_val, y_val, 
                     epochs, lr, patience, freeze_backbone=True, progress_callback=None):
-        """Train a single phase with early stopping."""
         self._build_model(freeze_backbone=freeze_backbone)
 
         train_dataset = FastImageDataset(X_train, y_train, self.train_transform)
@@ -925,7 +1007,6 @@ class FastInceptionV3Classifier:
             num_workers=0, pin_memory=pin_memory
         )
 
-        # Class weights for imbalance
         counts = Counter(y_train)
         total = len(y_train)
         weights = torch.tensor([
@@ -936,13 +1017,12 @@ class FastInceptionV3Classifier:
 
         criterion = nn.CrossEntropyLoss(weight=weights)
 
-        # Optimizer: different LR for backbone vs classifier
         params = [{'params': self.model.fc.parameters(), 'lr': lr}]
         if not freeze_backbone:
             params.append({
                 'params': list(self.model.Mixed_7b.parameters()) +
                           list(self.model.Mixed_7c.parameters()),
-                'lr': lr * 0.1  # 10x lower for fine-tuning layers
+                'lr': lr * 0.1
             })
 
         optimizer = torch.optim.Adam(params)
@@ -958,7 +1038,6 @@ class FastInceptionV3Classifier:
             if progress_callback:
                 progress_callback(epoch + 1, epochs)
 
-            # Training
             self.model.train()
             train_loss, train_correct, train_total = 0, 0, 0
 
@@ -990,7 +1069,6 @@ class FastInceptionV3Classifier:
                 train_correct += (predicted == batch_labels).sum().item()
                 train_total += batch_labels.size(0)
 
-            # Validation
             self.model.eval()
             val_correct, val_total = 0, 0
             val_preds, val_true = [], []
@@ -1032,7 +1110,6 @@ class FastInceptionV3Classifier:
                     print(_t("early_stopping_epoch", self.language, epoch+1))
                     break
 
-        # Restore best weights
         if best_state is not None:
             self.model.load_state_dict(best_state)
 
@@ -1040,11 +1117,6 @@ class FastInceptionV3Classifier:
         return best_val_acc
 
     def train_two_phase(self, X_train, y_train, X_val, y_val, progress_callback=None):
-        """
-        Two-phase training:
-        Phase 1: Transfer learning (frozen backbone, 5 epochs, lr=0.001)
-        Phase 2: Fine-tuning (unfreeze 7b+7c, 8 epochs, lr=0.0001)
-        """
         print(f"\n{'='*60}")
         print(_t("phase1_transfer_learning", self.language))
         print(f"{'='*60}")
@@ -1053,7 +1125,6 @@ class FastInceptionV3Classifier:
 
         def _phase1_progress(epoch, total):
             if progress_callback:
-                # Phase 1 = 5 epochs, map to 60-75%
                 pct = 60 + int((epoch / total) * 15)
                 progress_callback(_t("training_phase1_frozen", self.language), pct)
 
@@ -1063,20 +1134,17 @@ class FastInceptionV3Classifier:
             progress_callback=_phase1_progress
         )
 
-        # Save phase 1 weights
         phase1_state = {k: v.cpu().clone() for k, v in self.model.state_dict().items()}
 
         print(f"\n{'='*60}")
         print(_t("phase2_fine_tuning", self.language))
         print(f"{'='*60}")
 
-        # Rebuild with unfrozen layers, load phase 1 weights
         self._build_model(freeze_backbone=False)
         self.model.load_state_dict(phase1_state)
 
         def _phase2_progress(epoch, total):
             if progress_callback:
-                # Phase 2 = 8 epochs, map to 75-90%
                 pct = 75 + int((epoch / total) * 15)
                 progress_callback(_t("training_phase2_finetune", self.language), pct)
 
@@ -1090,7 +1158,6 @@ class FastInceptionV3Classifier:
         print(_t("final_results", self.language, val_acc_1, val_acc_2))
         print(f"{'='*60}")
 
-        # Save best model
         models_dir = Path(resource_path("modelos"))
         models_dir.mkdir(exist_ok=True)
         best_path = (models_dir / "best_model_fast.pth").resolve()
@@ -1122,10 +1189,8 @@ class FastInceptionV3Classifier:
         return np.array(predictions), np.array(confidences)
 
     def extract_features(self, images, batch_size=64):
-        """Extract 2048-dim features from avg_pool layer."""
         self.model.eval()
 
-        # Temporarily replace fc with Identity
         original_fc = self.model.fc
         self.model.fc = nn.Identity()
 
@@ -1155,10 +1220,6 @@ class FastInceptionV3Classifier:
 # =============================================================================
 
 class AdaptiveEnsembleClassifier:
-    """
-    Combina EntropyClassifier + CNNClassifier com pesos adaptativos.
-    Quanto mais próximo da fronteira de entropia, mais confia no CNN.
-    """
     def __init__(self, entropy_classifier, cnn_classifier,
                  entropy_weight=0.4, margin=0.3):
         self.entropy_clf = entropy_classifier
@@ -1208,25 +1269,6 @@ class AdaptiveEnsembleClassifier:
 # =============================================================================
 
 class SeafloorClassifier:
-    """
-    Classificador de fundo marinho com classes dinâmicas - VERSÃO REVISADA.
-
-    CORREÇÕES CRÍTICAS:
-    1. PCA para seleção usa DEEP FEATURES (InceptionV3, 2048 dims)
-    2. k-NN para expansão de labels usa DEEP FEATURES
-    3. Split treino/val/teste ANTES de qualquer augmentation
-    4. Treinamento em 2 fases: 5 épocas (frozen) + 8 épocas (fine-tune)
-    5. Fine-tuning só descongela Mixed_7b + Mixed_7c
-
-    Classes fixas (atalhos de teclado):
-        S → Sedimento
-        F → Coral_Fragmento  
-        R → Recife_Coral 
-
-    Classes customizadas (atalhos numéricos):
-        1, 2, 3... 9, 0 → adicionadas pelo usuário via menu
-    """
-
     FIXED_CLASSES = {
         "S": "Sedimento",
         "F": "Coral_Fragmento", 
@@ -1239,7 +1281,6 @@ class SeafloorClassifier:
         "Recife_Coral": "#0E00D1"
     }
 
-    # Mapeamento de nomes de exibição: nome interno → nome mostrado na UI
     DISPLAY_NAME_MAP = {
         "Coral_Vivo": "Recife_Coral",
     }
@@ -1258,11 +1299,9 @@ class SeafloorClassifier:
                  custom_colors=None,
                  language="en"):
 
-        # Inicializar classes fixas
         self.fixed_class_names = list(self.FIXED_CLASSES.values())
         self.fixed_colors = dict(self.FIXED_COLORS)
 
-        # Inicializar classes customizadas
         self.custom_classes = {}
         self.custom_colors = {}
 
@@ -1297,10 +1336,8 @@ class SeafloorClassifier:
         if self.normalize_colors:
             self.normalizer = ColorNormalizer(reference_path=reference_path)
 
-        # Initialize deep feature extractor (CRITICAL: shared across pipeline)
         self.deep_feature_extractor = DeepFeatureExtractor()
 
-        # Labeler now uses deep features
         self.labeler = SemiAutoLabeler(n_examples_per_class=n_examples_per_class, language=self.language)
         self.labeler.set_deep_feature_extractor(self.deep_feature_extractor)
 
@@ -1312,7 +1349,6 @@ class SeafloorClassifier:
         )
         self.adaptive_ensemble = None
 
-        # Criar diretórios
         self.output_dir.mkdir(parents=True, exist_ok=True)
         for sub in ["clusters", "normalized", "supervised", "pca_plots", "cropped", 
                     "train", "val", "test"]:
@@ -1321,13 +1357,12 @@ class SeafloorClassifier:
 
     def _generate_color(self, name):
         hue = abs(hash(name)) % 360 / 360.0
-        sat = 0.75 + (abs(hash(name + "_s")) % 25) / 100.0  # 0.75–1.0
-        val = 0.55 + (abs(hash(name + "_v")) % 20) / 100.0  # 0.55–0.75 (nunca branco)
+        sat = 0.75 + (abs(hash(name + "_s")) % 25) / 100.0
+        val = 0.55 + (abs(hash(name + "_v")) % 20) / 100.0
         rgb = colorsys.hsv_to_rgb(hue, sat, val)
         return '#{:02x}{:02x}{:02x}'.format(int(rgb[0]*255), int(rgb[1]*255), int(rgb[2]*255))
 
     def _migrate_class_names(self, data_dict):
-        """Migra nomes de classes antigos para os novos oficiais."""
         MIGRATIONS = {
             "Coral_Vivo": "Recife_Coral",
         }
@@ -1393,21 +1428,16 @@ class SeafloorClassifier:
         return True, shortcut, _t("category_added_with_shortcut", self.language, name, shortcut)
 
     def rename_class(self, old_name, new_name):
-        """Renomeia uma classe existente (custom ou fixa no display)."""
-        # Atualizar class_names
         if old_name in self.class_names:
             idx = self.class_names.index(old_name)
             self.class_names[idx] = new_name
-        # Atualizar custom_classes
         for shortcut, name in list(self.custom_classes.items()):
             if name == old_name:
                 self.custom_classes[shortcut] = new_name
-        # Mover cor
         if old_name in self.custom_colors:
             self.custom_colors[new_name] = self.custom_colors.pop(old_name)
         if old_name in self.class_colors:
             self.class_colors[new_name] = self.class_colors.pop(old_name)
-        # Registrar no display map para persistência
         self.DISPLAY_NAME_MAP[old_name] = new_name
         self.entropy_classifier.class_names = self.class_names
         return True
@@ -1444,7 +1474,6 @@ class SeafloorClassifier:
     def list_all_classes(self):
         result = []
         for shortcut, name in self.FIXED_CLASSES.items():
-            # Fallback: se por algum motivo a cor não existir, gera uma
             color = self.fixed_colors.get(name)
             if color is None:
                 color = self.FIXED_COLORS.get(name, self._generate_color(name))
@@ -1484,7 +1513,6 @@ class SeafloorClassifier:
     def load_config(self, path):
         with open(path, 'r', encoding='utf-8') as f:
             config = json.load(f)
-        # Migrar nomes antigos → novos
         config = self._migrate_class_names(config)
         self.custom_classes = config.get("custom_classes", {})
         self.custom_colors = config.get("custom_colors", {})
@@ -1501,7 +1529,6 @@ class SeafloorClassifier:
         for ext in ["*.jpg", "*.jpeg", "*.png", "*.bmp", "*.tif", "*.tiff"]:
             image_paths.extend(folder.glob(ext))
 
-        # Deduplicar (evita duplicatas em sistemas case-insensitive como Windows)
         image_paths = sorted(set(image_paths))
         if not image_paths:
             raise ValueError(_t("no_images_found_in_folder", self.language, folder_path))
@@ -1563,7 +1590,6 @@ class SeafloorClassifier:
         if not path.exists():
             raise FileNotFoundError(_t("model_not_found", self.language, path))
         checkpoint = torch.load(str(path), map_location="cpu", weights_only=False)
-        # Migrar nomes antigos → novos em todo o checkpoint
         checkpoint = self._migrate_class_names(checkpoint)
         self.class_names = checkpoint.get("class_names", self.class_names)
         self.class_colors = checkpoint.get("class_colors", self.class_colors)
@@ -1593,8 +1619,7 @@ class SeafloorClassifier:
         self.trained_classifier.model.load_state_dict(checkpoint["model_state_dict"])
         self.trained_classifier.model.eval()
 
-        # Normalizar nomes de classes para português (internal standard)
-        name_map = {}  # old_name -> new_name
+        name_map = {}
         normalized_names = []
         for name in self.class_names:
             new_name = _tc(name, "pt")
@@ -1602,21 +1627,18 @@ class SeafloorClassifier:
             normalized_names.append(new_name)
         self.class_names = normalized_names
 
-        # Normalizar chaves de custom_colors para português
         normalized_custom_colors = {}
         for old_name, color in self.custom_colors.items():
             new_name = name_map.get(old_name, _tc(old_name, "pt"))
             normalized_custom_colors[new_name] = color
         self.custom_colors = normalized_custom_colors
 
-        # Normalizar chaves de custom_classes para português
         normalized_custom_classes = {}
         for shortcut, old_name in self.custom_classes.items():
             new_name = name_map.get(old_name, _tc(old_name, "pt"))
             normalized_custom_classes[shortcut] = new_name
         self.custom_classes = normalized_custom_classes
 
-        # FORÇAR cores oficiais para classes fixas (sobrescreve TUDO do checkpoint)
         self.fixed_colors = dict(self.FIXED_COLORS)
         self.class_colors = {}
         for name, color in self.fixed_colors.items():
@@ -1624,14 +1646,12 @@ class SeafloorClassifier:
         for name, color in self.custom_colors.items():
             self.class_colors[name] = color
 
-        # Garante que TODAS as classes tenham cor e NUNCA seja branca
         OFFICIAL = {
             "Sedimento": "#8B4513",
             "Coral_Fragmento": "#FF8C00",
             "Recife_Coral": "#00339A",
         }
         for name in self.class_names:
-            # Prioridade: cor oficial > cor no class_colors > gerar nova
             official_color = OFFICIAL.get(name)
             if official_color:
                 self.class_colors[name] = official_color
@@ -1640,7 +1660,6 @@ class SeafloorClassifier:
                 if not existing or existing.strip().upper() in ("#00518A"):
                     self.class_colors[name] = self._generate_color(name)
 
-        # Garante que fixed_colors sempre tenha as classes fixas base
         for shortcut, name in self.FIXED_CLASSES.items():
             if name not in self.fixed_colors:
                 self.fixed_colors[name] = self.FIXED_COLORS.get(
@@ -1671,10 +1690,8 @@ class SeafloorClassifier:
         confidence = float(confs[0])
         if class_id >= len(self.class_names):
             class_id = len(self.class_names) - 1
-        internal_name = self.class_names[class_id]  # nome interno (pt, normalizado)
-        # Aplicar mapeamento de display se existir
+        internal_name = self.class_names[class_id]
         display_name = self.DISPLAY_NAME_MAP.get(internal_name, internal_name)
-        # Cor oficial hardcoded — nunca falha, nunca branca
         OFFICIAL = {
             "Sedimento": "#8B4513",
             "Coral_Fragmento": "#FF8C00",
@@ -1683,7 +1700,6 @@ class SeafloorClassifier:
         color = OFFICIAL.get(display_name) or OFFICIAL.get(internal_name)
         if not color:
             color = self.class_colors.get(display_name) or self.class_colors.get(internal_name, "#1565C0")
-        # Proteção final: nunca branco
         if color and isinstance(color, str):
             c = color.strip().upper()
             if c in ("#FFFFFF", "#FFF", "WHITE", ""):
@@ -1697,21 +1713,9 @@ class SeafloorClassifier:
             "shortcut": self.get_shortcut_for_class(internal_name)
         }
 
-
-    # =====================================================================
-    # MAIN CLASSIFICATION PIPELINE (REVISED)
-    # =====================================================================
-
     def classify_images(self, images_rgb, images_raw, image_names, folder_path=None,
                          parent_widget=None, progress_callback=None, status_callback=None,
                          skip_labeling=False):
-        """
-        Run full classification workflow WITH CRITICAL FIXES:
-        1. PCA uses DEEP FEATURES (InceptionV3, 2048-dim)
-        2. k-NN expansion uses DEEP FEATURES
-        3. Train/Val/Test split BEFORE augmentation
-        4. 2-phase training: 5 epochs (frozen) + 8 epochs (fine-tune)
-        """
 
         def _status(msg):
             ts = datetime.now().strftime("%H:%M:%S")
@@ -1726,7 +1730,6 @@ class SeafloorClassifier:
                 progress_callback(msg, pct)
 
         if not skip_labeling:
-            # ===== Step 1: Extract DEEP FEATURES for PCA (CRITICAL FIX) =====
             _status(_t("step1_extracting_deep_features", self.language))
             print(_t("using_inceptionv3", self.language))
             print(_t("cnn_sees_hint", self.language))
@@ -1737,14 +1740,12 @@ class SeafloorClassifier:
             deep_features = self.deep_feature_extractor.extract(images_rgb, progress_callback=feat_progress)
             print(_t("deep_features_shape", self.language, deep_features.shape))
 
-            # Scale and reduce for PCA visualization
             scaler = StandardScaler()
             deep_scaled = scaler.fit_transform(deep_features)
             pca_2d = PCA(n_components=2).fit_transform(deep_scaled)
             pca_obj = PCA(n_components=2).fit(deep_scaled)
             print(_t("pca_explained_variance", self.language, pca_obj.explained_variance_ratio_))
 
-            # ===== Step 2: INTERACTIVE labeling via Qt Dialog =====
             _status(_t("step2_interactive_labeling", self.language))
             _progress("Interactive labeling", 20)
 
@@ -1754,7 +1755,6 @@ class SeafloorClassifier:
                 parent_widget=parent_widget
             )
 
-            # ===== Step 3: EXPAND labels with k-NN in DEEP FEATURE space =====
             _status(_t("step3_expanding_labels", self.language))
             _progress(_t("knn_expansion_progress", self.language), 30)
             self.labeler.expand_labels_nearest_neighbors(images_rgb, n_neighbors=50)
@@ -1767,7 +1767,6 @@ class SeafloorClassifier:
             n_labeled = len(self.labeler.labels)
             print(_t("using_preexisting_labels", self.language, n_labeled))
 
-        # ===== Step 4: CROP to 299×299 =====
         _status("STEP 4: Cropping to 299×299")
         _progress("Cropping", 35)
 
@@ -1788,7 +1787,6 @@ class SeafloorClassifier:
             images_cropped_raw = images_raw
             images_cropped_rgb = images_rgb
 
-        # ===== Step 5: Color normalization =====
         _status(_t("step5_color_normalization", self.language))
         _progress(_t("color_norm_progress", self.language), 40)
 
@@ -1804,7 +1802,6 @@ class SeafloorClassifier:
         else:
             images_normalized_rgb = images_cropped_rgb
 
-        # ===== Step 6: Get labeled data (NO augmentation yet!) =====
         _status(_t("step6_preparing_data", self.language))
         _progress(_t("preparing_data_progress", self.language), 45)
 
@@ -1815,12 +1812,10 @@ class SeafloorClassifier:
         print(_t("labeled_samples", self.language, len(X_labeled)))
         print(_t("class_distribution", self.language, dict(Counter(y_labeled))))
 
-        # ===== Step 7: STRATIFIED SPLIT (CRITICAL FIX - before augmentation!) =====
         _status(_t("step7_stratified_split", self.language))
         _progress(_t("split_progress", self.language), 50)
         print(_t("critical_split_before_aug", self.language))
 
-        # First split: separate test set (15%)
         X_temp, X_test, y_temp, y_test = train_test_split(
             X_labeled, y_labeled, 
             test_size=0.15, 
@@ -1828,7 +1823,6 @@ class SeafloorClassifier:
             random_state=42
         )
 
-        # Second split: separate validation from temp (17.6% of temp ≈ 15% of total)
         X_train, X_val, y_train, y_val = train_test_split(
             X_temp, y_temp,
             test_size=0.176,
@@ -1843,7 +1837,6 @@ class SeafloorClassifier:
         print(_t("val_distribution", self.language, dict(Counter(y_val))))
         print(_t("test_distribution", self.language, dict(Counter(y_test))))
 
-        # ===== Step 8: Balance training set with augmentation (ONLY train!) =====
         _status(_t("step8_balancing", self.language))
         _progress(_t("data_aug_progress", self.language), 55)
 
@@ -1857,7 +1850,6 @@ class SeafloorClassifier:
         print(_t("after_balancing", self.language, len(X_train_bal)))
         print(_t("balanced_distribution", self.language, dict(Counter(y_train_bal))))
 
-        # ===== Step 9: Train classifier with 2-phase approach =====
         _status(_t("step9_training", self.language))
         _progress(_t("training_progress", self.language), 60)
 
@@ -1869,7 +1861,6 @@ class SeafloorClassifier:
 
         self.trained_classifier = classifier
 
-        # ===== Step 10: Evaluate on TEST set (never seen before!) =====
         _status(_t("step10_evaluating", self.language))
         _progress(_t("evaluation_progress", self.language), 90)
 
@@ -1880,7 +1871,6 @@ class SeafloorClassifier:
         print(_t("predicted", self.language, dict(Counter(test_preds))))
         print(_t("true", self.language, dict(Counter(y_test))))
 
-        # ===== Step 11: Predict on ALL images =====
         _status(_t("step11_predicting", self.language))
         _progress(_t("prediction_progress", self.language), 92)
 
@@ -1888,19 +1878,16 @@ class SeafloorClassifier:
             images_normalized_rgb, batch_size=64
         )
 
-        # ===== Step 12: Unsupervised clustering (for comparison) =====
         _status(_t("step12_clustering", self.language))
         _progress(_t("clustering_progress", self.language), 95)
 
         unsupervised_preds = self._run_unsupervised(images_normalized_rgb)
 
-        # ===== Step 13: Comparison =====
         _status(_t("step13_comparing", self.language))
         _progress(_t("comparison_progress", self.language), 97)
 
         self._compare_methods(supervised_preds, unsupervised_preds, confidences)
 
-        # ===== Step 14: Save ORIGINAL images to result folders =====
         _status(_t("step14_saving", self.language))
         _progress(_t("saving_progress", self.language), 98)
 
@@ -1912,14 +1899,12 @@ class SeafloorClassifier:
             dst = self.output_dir / "clusters" / f"cluster{unsupervised_preds[i]}" / name
             cv2.imwrite(str(dst), images_raw[i])
 
-        # ===== Step 15: Visualizations =====
         _status(_t("step15_visualizations", self.language))
         _progress(_t("visualizations_progress", self.language), 99)
 
         self._visualize_pca_supervised(images_normalized_rgb, supervised_preds, confidences)
         self._visualize_pca_unsupervised(images_normalized_rgb, unsupervised_preds)
 
-        # Salvar modelo treinado com metadados completos
         _status(_t("saving_trained_model", self.language))
         try:
             model_path = self.save_model()
@@ -1934,7 +1919,6 @@ class SeafloorClassifier:
         return supervised_preds, unsupervised_preds, confidences
 
     def _run_unsupervised(self, images_normalized_rgb):
-        """Unsupervised clustering com InceptionV3 deep features."""
         print(_t("extracting_for_clustering", self.language))
         cnn_features = self.deep_feature_extractor.extract(images_normalized_rgb)
 
@@ -1962,7 +1946,6 @@ class SeafloorClassifier:
         print(_t("unsupervised_distribution", self.language), Counter(unsupervised))
 
     def _visualize_pca_supervised(self, images, predictions, confidences):
-        """Visualização PCA supervisionada com deep features."""
         if self.trained_classifier is None:
             return
 
@@ -2026,7 +2009,6 @@ class SeafloorClassifier:
         print(_t("saved_to", self.language, out))
 
     def _visualize_pca_unsupervised(self, images, predictions):
-        """Visualização PCA não-supervisionada com deep features."""
         print(_t("extracting_for_unsupervised_pca", self.language))
         cnn_features = self.deep_feature_extractor.extract(images)
 
@@ -2076,33 +2058,21 @@ class SeafloorClassifier:
         plt.close()
         print(_t("saved_to", self.language, out))
 
-
-    # =====================================================================
-    # TRAIN FROM COLLECTED DATA (REVISED)
-    # =====================================================================
-
     def train_from_collected_data(self, data_dir, min_samples_per_class=5,
                                    parent_widget=None):
-        """
-        Treina o classificador a partir de frames coletados durante anotação.
-        REVISADO: Usa split estratificado ANTES de augmentation.
-        """
         data_dir = Path(data_dir)
         if not data_dir.exists():
             raise ValueError(_t("directory_not_found", self.language, data_dir))
 
-        # Descobrir classes a partir das subpastas
         class_dirs = [d for d in data_dir.iterdir()
                       if d.is_dir() and any(d.glob("*.jpg"))]
 
         if len(class_dirs) < 2:
             raise ValueError(_t("min_2_classes_required", self.language, len(class_dirs)))
 
-        # Atualizar classes do classificador
         class_names_from_dirs = sorted([d.name for d in class_dirs])
         new_custom = [n for n in class_names_from_dirs if n not in self.fixed_class_names]
 
-        # Resetar classes customizadas
         self.custom_classes = {}
         self.custom_colors = {}
         for i, name in enumerate(new_custom):
@@ -2117,7 +2087,6 @@ class SeafloorClassifier:
         self.entropy_classifier.class_names = self.class_names
         self._refresh_cluster_dirs()
 
-        # Carregar todas as imagens
         images_raw = []
         images_rgb = []
         image_names = []
@@ -2152,7 +2121,6 @@ class SeafloorClassifier:
 
         labels = np.array(labels)
 
-        # Executar workflow completo REVISADO
         supervised_preds, unsupervised_preds, confidences = self.classify_images(
             images_rgb=np.array(images_rgb),
             images_raw=np.array(images_raw),
@@ -2161,7 +2129,6 @@ class SeafloorClassifier:
             parent_widget=parent_widget
         )
 
-        # Salvar modelo
         model_path = self.save_model(data_dir / "seafloor_model.pt")
         config_path = self.save_config(data_dir / "classifier_config.json")
 
@@ -2195,10 +2162,9 @@ class SeafloorClassificationThread(QThread):
         self.mutex = QMutex()
         self.condition = QWaitCondition()
         self._interactive_result = None
-        # NÃO usar sinal/slot cross-thread — usamos chamada direta thread-safe via set_labeling_result
+        self.setObjectName("SeafloorClassificationThread")
 
     def set_labeling_result(self, labels):
-        """Thread-safe: chamado pela UI thread para entregar o resultado do labeling."""
         with QMutexLocker(self.mutex):
             self._interactive_result = labels
             self.condition.wakeOne()
@@ -2219,6 +2185,7 @@ class SeafloorClassificationThread(QThread):
         with QMutexLocker(self.mutex):
             self.running = False
             self.condition.wakeOne()
+        self.quit()
 
     def run(self):
         if self.mode == "batch":
@@ -2237,7 +2204,6 @@ class SeafloorClassificationThread(QThread):
             self.progress.emit(5)
             self.status.emit(_t("extracting_deep_features_pca", self.language))
 
-            # REVISED: Use deep features for PCA
             def feat_progress(pct):
                 self.progress.emit(5 + int(pct * 0.10))
 
@@ -2257,10 +2223,9 @@ class SeafloorClassificationThread(QThread):
                 self.classifier.n_clusters, self.classifier.class_names
             )
 
-            # Espera thread-safe pela resposta do labeling (UI thread chama set_labeling_result)
             with QMutexLocker(self.mutex):
                 while self._interactive_result is None and self.running:
-                    self.condition.wait(self.mutex, 100)  # 100ms timeout para checar self.running
+                    self.condition.wait(self.mutex, 100)
 
             if not self.running:
                 self.finished_signal.emit(False, None, _t("cancelled_by_user", self.language))
@@ -2272,7 +2237,6 @@ class SeafloorClassificationThread(QThread):
 
             self.classifier.labeler.labels = self._interactive_result
 
-            # REVISED: Expand with deep features
             self.status.emit(_t("expanding_labels_knn", self.language))
             self.progress.emit(25)
             self.classifier.labeler.expand_labels_nearest_neighbors(images_rgb, n_neighbors=50)
@@ -2311,7 +2275,6 @@ class SeafloorClassificationThread(QThread):
             self.finished_signal.emit(False, None, _t("error_detail", self.language, str(e), traceback.format_exc()))
 
     def _run_realtime(self):
-        """Classifica frames da fila usando modelo já treinado."""
         if not self.classifier.has_trained_model():
             self.status.emit(_t("error_no_trained_model", self.language))
             self.finished_signal.emit(False, None, _t("model_not_loaded", self.language))
@@ -2356,7 +2319,8 @@ class SeafloorClassificationDialog(QDialog):
         super().__init__(parent)
         self.language = language
         self.setWindowTitle(_t("seafloor_classification_title", self.language))
-        self.resize(500, 450)
+        self.setMinimumSize(560, 620)
+        self.resize(560, 680)
         self.worker = None
         self._build_ui()
 
@@ -2381,7 +2345,6 @@ class SeafloorClassificationDialog(QDialog):
         folder_layout.addWidget(browse_btn)
         layout.addLayout(folder_layout)
 
-        # Nome do experimento
         exp_layout = QHBoxLayout()
         exp_layout.addWidget(QLabel(_t("experiment", self.language)))
         self.exp_name_input = QLineEdit("exp01_baseline")
@@ -2417,13 +2380,14 @@ class SeafloorClassificationDialog(QDialog):
 
         layout.addWidget(settings_group)
 
+        # FIX: progress bar com altura mínima e alinhamento central para
+        # evitar que a porcentagem seja cortada verticalmente
         self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 100)
+        _style_progress_bar(self.progress_bar)
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(False)
         layout.addWidget(self.progress_bar)
 
-        # Log ao vivo
         self.log_text = QTextEdit()
         self.log_text.setReadOnly(True)
         self.log_text.setMaximumHeight(120)
@@ -2475,7 +2439,6 @@ class SeafloorClassificationDialog(QDialog):
         if not self.folder_path:
             return
 
-        # Criar classificador com pasta do experimento
         exp_name = self.exp_name_input.text().strip() or "exp01_baseline"
         exp_name = exp_name.replace(" ", "_").replace("/", "_")
         output_dir = os.path.join(self.folder_path, "seafloor_output", exp_name)
@@ -2495,7 +2458,6 @@ class SeafloorClassificationDialog(QDialog):
         self.log_text.append(_t("info_prefix", self.language) + " " + _t("experiment", self.language) + f": {exp_name}")
         self.log_text.append(_t("info_prefix", self.language) + " " + _t("output_dir_label", self.language) + f": {output_dir}")
 
-        # Configurar UI para modo "rodando"
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(0)
         self.log_text.setVisible(True)
@@ -2504,13 +2466,13 @@ class SeafloorClassificationDialog(QDialog):
         self.start_btn.setText(_t("processing", self.language))
         self.cancel_btn.setText(_t("cancel", self.language))
 
-        # Criar e configurar worker thread
         self.worker = SeafloorClassificationThread(self.classifier, parent=self)
         self.worker.set_batch_mode(self.folder_path)
         self.worker.progress.connect(self._on_progress)
         self.worker.status.connect(self._on_status)
         self.worker.finished_signal.connect(self._on_finished)
         self.worker.request_interactive_labeling.connect(self._on_request_labeling)
+        self.worker.finished.connect(self.worker.deleteLater)
         self.worker.start()
 
     def _on_progress(self, value):
@@ -2518,17 +2480,10 @@ class SeafloorClassificationDialog(QDialog):
 
     def _on_status(self, msg):
         self.log_text.append(msg)
-        # Auto-scroll para o final
         scrollbar = self.log_text.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())
 
     def _on_request_labeling(self, images_rgb, image_names, pca_2d, n_clusters, class_names):
-        """Mostra o dialog de labeling interativo na thread principal.
-
-        IMPORTANTE: este slot roda na thread principal (UI). O dialog é modal
-        e bloqueante. Quando o usuário termina, chamamos set_labeling_result()
-        diretamente no worker — isso é thread-safe e acorda o worker imediatamente.
-        """
         labels = self.classifier.labeler.interactive_labeling_qt(
             images_rgb, image_names, pca_2d,
             n_clusters, class_names,
@@ -2537,15 +2492,22 @@ class SeafloorClassificationDialog(QDialog):
         if not labels or len(labels) == 0:
             QMessageBox.warning(self, _t("warning", self.language),
                 _t("no_examples_selected_auto", self.language))
-        # Chamada direta thread-safe — NÃO usar sinal/slot cross-thread
-        self.worker.set_labeling_result(labels)
+        if self.worker is not None:
+            self.worker.set_labeling_result(labels)
 
     def _on_finished(self, success, results, message):
+        worker = self.worker
+        self.worker = None
+        if worker is not None:
+            worker.quit()
+            if not worker.wait(3000):
+                worker.terminate()
+                worker.wait()
+
         self.start_btn.setEnabled(True)
         self.start_btn.setText(_t("start_classification", self.language))
         self.progress_bar.setVisible(False)
 
-        # Salvar modelo explicitamente (garantia caso o pipeline tenha falhado)
         if success and hasattr(self, 'classifier') and self.classifier.has_trained_model():
             try:
                 model_path = self.classifier.save_model()
@@ -2576,179 +2538,10 @@ class SeafloorClassificationDialog(QDialog):
             QMessageBox.critical(self, _t("error", self.language), message)
 
     def reject(self):
-        if self.worker and self.worker.isRunning():
+        if self.worker is not None:
             self.worker.stop()
-            self.worker.wait(2000)
+            if not self.worker.wait(2000):
+                self.worker.terminate()
+                self.worker.wait()
+            self.worker = None
         super().reject()
-
-
-class SeafloorClassManager(QDialog):
-    """Diálogo para gerenciar categorias do classificador de fundo."""
-
-    classes_changed = pyqtSignal()
-
-    def __init__(self, classifier, parent=None, language=None):
-        super().__init__(parent)
-        self.classifier = classifier
-        self.language = language or getattr(classifier, "language", "en")
-        self.setWindowTitle(_t("manage_seafloor_categories", self.language))
-        self.resize(450, 550)
-        self._build_ui()
-        self._refresh_list()
-
-    def _build_ui(self):
-        layout = QVBoxLayout(self)
-
-        info = QLabel(
-            "<b>" + _t("fixed_classes_label", self.language) + "</b> " +
-            _t("fixed_classes_desc", self.language) + "<br>" +
-            "<b>" + _t("custom_classes_label", self.language) + "</b> " +
-            _t("custom_classes_desc", self.language) + "<br>" +
-            _t("max_custom_classes_hint", self.language)
-        )
-        info.setWordWrap(True)
-        layout.addWidget(info)
-
-        layout.addWidget(QLabel("<b>" + _t("categories_label", self.language) + "</b>"))
-        self.class_list = QListWidget()
-        self.class_list.setStyleSheet("""
-            QListWidget {
-                font-size: 13px;
-            }
-            QListWidget::item {
-                padding: 8px;
-                border-bottom: 1px solid #ddd;
-            }
-        """)
-        layout.addWidget(self.class_list)
-
-        add_group = QGroupBox(_t("add_new_category", self.language))
-        add_layout = QFormLayout(add_group)
-
-        self.new_name = QLineEdit()
-        self.new_name.setPlaceholderText(_t("example_placeholder", self.language))
-        add_layout.addRow(_t("name_label", self.language), self.new_name)
-
-        color_layout = QHBoxLayout()
-        self.color_preview = QLabel("    ")
-        self.color_preview.setFixedSize(30, 30)
-        self.color_preview.setStyleSheet("background-color: #808080; border: 1px solid #333;")
-        self.selected_color = None
-
-        color_btn = QPushButton(_t("choose_color", self.language))
-        color_btn.clicked.connect(self._choose_color)
-        color_layout.addWidget(self.color_preview)
-        color_layout.addWidget(color_btn)
-        color_layout.addStretch()
-        add_layout.addRow(_t("color_label", self.language), color_layout)
-
-        add_btn = QPushButton(_t("add", self.language))
-        add_btn.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold;")
-        add_btn.clicked.connect(self._add_class)
-        add_layout.addRow(add_btn)
-
-        layout.addWidget(add_group)
-
-        remove_btn = QPushButton(_t("remove_selected", self.language))
-        remove_btn.setStyleSheet("background-color: #f44336; color: white;")
-        remove_btn.clicked.connect(self._remove_class)
-        layout.addWidget(remove_btn)
-
-        layout.addStretch()
-        btn_layout = QHBoxLayout()
-        save_btn = QPushButton(_t("save_configuration", self.language))
-        save_btn.clicked.connect(self._save_config)
-        close_btn = QPushButton(_t("close", self.language))
-        close_btn.clicked.connect(self.accept)
-        btn_layout.addWidget(save_btn)
-        btn_layout.addStretch()
-        btn_layout.addWidget(close_btn)
-        layout.addLayout(btn_layout)
-
-    def _choose_color(self):
-        color = QColorDialog.getColor()
-        if color.isValid():
-            self.selected_color = color.name()
-            self.color_preview.setStyleSheet(
-                f"background-color: {self.selected_color}; border: 1px solid #333;"
-            )
-
-    def _add_class(self):
-        name = self.new_name.text().strip()
-        if not name:
-            QMessageBox.warning(self, _t("error", self.language), _t("enter_category_name", self.language))
-            return
-
-        success, shortcut, msg = self.classifier.add_custom_class(
-            name, self.selected_color
-        )
-
-        if success:
-            self._refresh_list()
-            self.new_name.clear()
-            self.selected_color = None
-            self.color_preview.setStyleSheet("background-color: #808080; border: 1px solid #333;")
-            self.classes_changed.emit()
-        else:
-            QMessageBox.warning(self, _t("error", self.language), msg)
-
-    def _remove_class(self):
-        current = self.class_list.currentItem()
-        if not current:
-            return
-
-        text = current.text()
-        if "[FIXO]" in text:
-            QMessageBox.warning(self, _t("error", self.language), _t("seafloor_class_fixed", self.language))
-            return
-
-        # Find the class in the list to get internal_name
-        classes = self.classifier.list_all_classes()
-        # Extract display name from text: "[S] Sediment (#8B4513) [FIXO]"
-        import re
-        match = re.search(r'\] (.+?) \(', text)
-        if match:
-            display_name = match.group(1)
-            # Find internal_name by matching display name
-            internal_name = None
-            for cls in classes:
-                if cls["name"] == display_name:
-                    internal_name = cls.get("internal_name", cls["name"])
-                    break
-            if not internal_name:
-                internal_name = display_name
-            reply = QMessageBox.question(self, _t("confirm", self.language),
-                                       _t("confirm_remove_category", self.language, display_name))
-            if reply == QMessageBox.StandardButton.Yes:
-                success, msg = self.classifier.remove_custom_class(internal_name)
-                if success:
-                    self._refresh_list()
-                    self.classes_changed.emit()
-                else:
-                    QMessageBox.warning(self, _t("error", self.language), msg)
-
-    def _refresh_list(self):
-        self.class_list.clear()
-        classes = self.classifier.list_all_classes()
-
-        for cls in classes:
-            shortcut = cls["shortcut"]
-            name = cls["name"]
-            color = cls["color"]
-            type_ = cls["type"]
-
-            item_text = f"[{shortcut}] {name} ({color})"
-            if type_ == "fixed":
-                item_text += " [" + _t("fixed_marker", self.language) + "]"
-
-            item = QListWidgetItem(item_text)
-
-            pixmap = QPixmap(16, 16)
-            pixmap.fill(QColor(color))
-            item.setIcon(QIcon(pixmap))
-
-            self.class_list.addItem(item)
-
-    def _save_config(self):
-        path = self.classifier.save_config()
-        QMessageBox.information(self, _t("success", self.language), _t("config_saved_to", self.language, path))
