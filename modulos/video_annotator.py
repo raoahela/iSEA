@@ -51,6 +51,8 @@ from .seafloor_classifier import (
     SeafloorClassificationThread,
     SeafloorClassificationDialog
 )
+from .balance_diagnostic import BalanceDiagnosticDialog
+from .utils import resource_path, style_progress_dialog
 
 
 # =============================================================================
@@ -491,15 +493,15 @@ class VideoAnnotator(QMainWindow):
                 background-color: #FAFCFD;
                 color: #37474F;
             }
-            QMenuBar {
-                background-color: #F5FAFC;
-                color: #37474F;
-                border-bottom: 1px solid #D6EAF8;
-            }
             QMenu {
                 background-color: #FFFFFF;
                 color: #37474F;
                 border: 1px solid #D6EAF8;
+                padding: 4px 0px;
+            }
+            QMenu::item {
+                padding: 6px 32px 6px 24px;   /* direita = 32px reserva para o atalho */
+                background: transparent;
             }
             QMenu::item:selected {
                 background-color: #E1F5FE;
@@ -507,6 +509,19 @@ class VideoAnnotator(QMainWindow):
             }
             QMenu::item:pressed {
                 background-color: #B3E5FC;
+            }
+            QMenu::item:disabled {
+                color: #90A4AE;
+            }
+            QMenu::separator {
+                height: 1px;
+                background: #D6EAF8;
+                margin: 4px 8px;
+            }
+            QMenu::right-arrow {
+                width: 12px;
+                height: 12px;
+                margin-right: 8px;
             }
             QToolBar {
                 background-color: #F0F9FF;
@@ -587,13 +602,55 @@ class VideoAnnotator(QMainWindow):
         if enable:
             self._previous_action.setIcon(self.recolor_icon(QStyle.StandardPixmap.SP_MediaSkipBackward))
             self._play_action.setIcon(self.recolor_icon(QStyle.StandardPixmap.SP_MediaPlay))
-            self._play_action.setIcon(self.recolor_icon(QStyle.StandardPixmap.SP_MediaPause))
             self._next_action.setIcon(self.recolor_icon(QStyle.StandardPixmap.SP_MediaSkipForward))
 
             self.setStyleSheet("""
                 QWidget {
                     background-color: #353535;
                     color: #ffffff;
+                }
+                QMenuBar {
+                    background-color: #2D2D2D;
+                    color: #ECEFF1;
+                    border-bottom: 1px solid #444;
+                }
+                QMenuBar::item {
+                    background: transparent;
+                    padding: 4px 10px;
+                }
+                QMenuBar::item:selected {
+                    background-color: #2A82DA;
+                    color: #FFFFFF;
+                }
+                QMenuBar::item:pressed {
+                    background-color: #1E6FBF;
+                }
+                QMenu {
+                    background-color: #2D2D2D;
+                    color: #ECEFF1;
+                    border: 1px solid #444;
+                    padding: 4px 0px;
+                }
+                QMenu::item {
+                    padding: 6px 32px 6px 24px;
+                    background: transparent;
+                }
+                QMenu::item:selected {
+                    background-color: #2A82DA;
+                    color: #FFFFFF;
+                }
+                QMenu::item:disabled {
+                    color: #78909C;
+                }
+                QMenu::separator {
+                    height: 1px;
+                    background: #444;
+                    margin: 4px 8px;
+                }
+                QMenu::right-arrow {
+                    width: 12px;
+                    height: 12px;
+                    margin-right: 8px;
                 }
             """)
 
@@ -2051,6 +2108,7 @@ class VideoAnnotator(QMainWindow):
             (labels_dir / subdir).mkdir(parents=True, exist_ok=True)
 
         progress = QProgressDialog(self.texts.get("copying_frames", "Copying frames…"), self.texts.get("cancel_pt", "Cancel"), 0, len(frames), self)
+        style_progress_dialog(progress) 
         progress.setWindowModality(Qt.WindowModality.WindowModal)
         progress.show()
         QApplication.processEvents()
@@ -2196,6 +2254,7 @@ class VideoAnnotator(QMainWindow):
                 return
 
             progress = QProgressDialog(self.texts["exporting_frames"], self.texts["cancel"], 0, len(all_frames), self)
+            style_progress_dialog(progress) 
             progress.setWindowTitle(self.texts["exporting_dataset"])
             progress.setWindowModality(Qt.WindowModality.WindowModal)
             progress.show()
@@ -2646,6 +2705,9 @@ class VideoAnnotator(QMainWindow):
                 return
 
             config_path = self._create_or_update_dataset_yaml(dataset_dir, class_to_id)
+            dataset_dir = self._run_balance_diagnostic(dataset_dir)
+            if dataset_dir is None:
+                return
 
             train_config = self._show_training_dialog(dataset_dir, safe_name, models_dir)
             if not train_config:
@@ -2654,6 +2716,7 @@ class VideoAnnotator(QMainWindow):
             progress = QProgressDialog(
                 self.texts["training_progress"], self.texts["cancel"],
                 0, train_config["epochs"], self)
+            style_progress_dialog(progress) 
             progress.setWindowTitle(self.texts["training_model"])
             progress.setWindowModality(Qt.WindowModality.WindowModal)
             progress.setMinimumDuration(0)
@@ -2711,6 +2774,13 @@ class VideoAnnotator(QMainWindow):
         with open(config_path, 'w') as f:
             yaml.dump(config, f)
         return config_path
+
+    def _run_balance_diagnostic(self, dataset_dir):
+        dlg = BalanceDiagnosticDialog(
+            os.path.join(dataset_dir, "dataset.yaml"), self.language, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return dlg.dataset_dir
 
     def _show_training_dialog(self, dataset_dir, safe_name, models_dir):
         """Exibe diálogo de configuração avançada do treinamento."""
@@ -3408,6 +3478,7 @@ class VideoAnnotator(QMainWindow):
         """Extrai e salva frames das detecções."""
         saved = {}
         progress = QProgressDialog(self.texts["exporting_frames"], self.texts["cancel"], 0, len(detections), self)
+        style_progress_dialog(progress)  
         progress.setWindowModality(Qt.WindowModality.WindowModal)
         progress.show()
 
@@ -3589,7 +3660,7 @@ class VideoAnnotator(QMainWindow):
                 is_dataset_mode, train_frames, val_frames, index_offset
             )
 
-            self._write_dataset_yaml(Path(output_dir) / "dataset.yaml", output_dir, class_to_id)
+            self._write_dataset_yaml(Path(output_dir) / "dataset.yaml", Path(output_dir), class_to_id)
             self._show_segmentation_export_summary(images_dir, labels_dir, exported_count, class_to_id)
             return exported_count
 
@@ -3633,6 +3704,7 @@ class VideoAnnotator(QMainWindow):
                                     class_to_id, is_dataset_mode, train_frames, val_frames, index_offset):
         """Exporta frames e labels de segmentação."""
         progress = QProgressDialog(self.texts["exporting_frames"], self.texts["cancel"], 0, len(all_frames), self)
+        style_progress_dialog(progress)  
         progress.setWindowTitle(self.texts["exporting_dataset"])
         progress.setWindowModality(Qt.WindowModality.WindowModal)
         progress.show()
@@ -3766,6 +3838,7 @@ class VideoAnnotator(QMainWindow):
 
         progress = QProgressDialog(self.texts.get("training_seg_model", "Training segmentation model..."), self.texts.get("cancel", "Cancel"),
                                      0, train_config["epochs"], self)
+        style_progress_dialog(progress)
         progress.setWindowModality(Qt.WindowModality.WindowModal)
         progress.show()
 
@@ -4448,6 +4521,7 @@ class VideoAnnotator(QMainWindow):
             self.texts.get("running_inference", "Running inference..."),
             self.texts.get("cancel", "Cancel"),
             0, len(image_files), self)
+        style_progress_dialog(progress)     
         progress.setWindowModality(Qt.WindowModality.WindowModal)
         progress.setMinimumDuration(0)
         progress.show()
