@@ -29,6 +29,7 @@ class SAM2Thread(QThread):
         self.current_frame = None
         self.current_frame_num = 0
         self.prompts = []
+        self.point_labels = None
         self.prompt_type = "points"
         self.preview_mode = False
 
@@ -67,12 +68,14 @@ class SAM2Thread(QThread):
     # =====================================================================
 
     def set_frame_and_prompts(self, frame, frame_num, prompts,
-                              prompt_type="points", preview=False):
+                              prompt_type="points", preview=False,
+                              point_labels=None):
         """Define frame e prompts para processamento na próxima iteração."""
         with QMutexLocker(self.mutex):
             self.current_frame = frame
             self.current_frame_num = frame_num
             self.prompts = prompts
+            self.point_labels = point_labels
             self.prompt_type = prompt_type
             self.preview_mode = preview
             self.condition.wakeOne()
@@ -81,6 +84,7 @@ class SAM2Thread(QThread):
         """Limpa prompts e frame pendentes."""
         with QMutexLocker(self.mutex):
             self.prompts = []
+            self.point_labels = None
             self.current_frame = None
 
     def stop(self):
@@ -113,6 +117,9 @@ class SAM2Thread(QThread):
                 frame = self.current_frame
                 frame_num = self.current_frame_num
                 prompts = list(self.prompts) if self.prompts else []
+                point_labels = (
+                    list(self.point_labels) if self.point_labels is not None else None
+                )
                 prompt_type = self.prompt_type
                 is_preview = self.preview_mode
                 self.current_frame = None  # evita reprocessar
@@ -121,16 +128,20 @@ class SAM2Thread(QThread):
                 self.error.emit("SAM model not available")
                 continue
 
-            self._process_frame(frame, frame_num, prompts, prompt_type, is_preview)
+            self._process_frame(
+                frame, frame_num, prompts, prompt_type, is_preview, point_labels
+            )
 
     # =====================================================================
     # PROCESSAMENTO DE FRAME
     # =====================================================================
 
-    def _process_frame(self, frame, frame_num, prompts, prompt_type, is_preview):
+    def _process_frame(
+        self, frame, frame_num, prompts, prompt_type, is_preview, point_labels=None
+    ):
         """Executa inferência SAM em um frame."""
         try:
-            kwargs = self._build_kwargs(prompts, prompt_type)
+            kwargs = self._build_kwargs(prompts, prompt_type, point_labels)
             if kwargs is None:
                 if not is_preview:
                     self.error.emit("Invalid or empty prompts")
@@ -146,14 +157,14 @@ class SAM2Thread(QThread):
                 return
 
             self._handle_result(results[0], frame, frame_num,
-                                prompts, prompt_type, is_preview)
+                                prompts, prompt_type, is_preview, point_labels)
 
         except Exception as e:
             msg = f"SAM 2 error: {str(e)}"
             if not is_preview:
                 self.error.emit(msg)
 
-    def _build_kwargs(self, prompts, prompt_type):
+    def _build_kwargs(self, prompts, prompt_type, point_labels=None):
         """Constrói kwargs para model.predict baseado no tipo de prompt."""
         if prompt_type == "points":
             if not prompts:
@@ -164,9 +175,22 @@ class SAM2Thread(QThread):
                 return None
             if not normalized:
                 return None
+            if point_labels is None:
+                point_labels = [1] * len(normalized)
+            else:
+                try:
+                    point_labels = [int(label) for label in point_labels]
+                except (TypeError, ValueError):
+                    return None
+                if (
+                    len(point_labels) != len(normalized)
+                    or any(label not in (0, 1) for label in point_labels)
+                ):
+                    return None
             return {
-                "points": normalized,
-                "labels": [1] * len(normalized),
+                # Extra batch dimension groups every click as one object's prompts.
+                "points": [normalized],
+                "labels": [point_labels],
             }
 
         elif prompt_type == "bboxes":
@@ -192,7 +216,10 @@ class SAM2Thread(QThread):
     # TRATAMENTO DE RESULTADO
     # =====================================================================
 
-    def _handle_result(self, result, frame, frame_num, prompts, prompt_type, is_preview):
+    def _handle_result(
+        self, result, frame, frame_num, prompts, prompt_type, is_preview,
+        point_labels=None
+    ):
         """Processa resultado SAM e emite sinal apropriado."""
         masks = result.masks
 
@@ -208,14 +235,18 @@ class SAM2Thread(QThread):
                 self.error.emit("No masks generated")
             return
 
-        mask_data = self._build_mask_data(masks, frame, prompts, prompt_type)
+        mask_data = self._build_mask_data(
+            masks, frame, prompts, prompt_type, point_labels
+        )
 
         if is_preview:
             self.mask_preview.emit(mask_data, frame, frame_num)
         else:
             self.mask_finished.emit(mask_data, frame, frame_num)
 
-    def _build_mask_data(self, masks, frame, prompts, prompt_type):
+    def _build_mask_data(
+        self, masks, frame, prompts, prompt_type, point_labels=None
+    ):
         """Constrói dicionário com dados da máscara."""
         data = masks.data
 
@@ -254,5 +285,6 @@ class SAM2Thread(QThread):
             "scores": [0.95] * len(all_masks),
             "orig_shape": getattr(masks, 'orig_shape', frame.shape[:2]),
             "prompts": prompts,
+            "point_labels": point_labels,
             "prompt_type": prompt_type,
         }

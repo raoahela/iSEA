@@ -19,6 +19,10 @@ __pycache__/
 # Modelos treinados gerados automaticamente
 modelos/best_model_fast.pth
 
+# Checkpoints SAM 3 baixados separadamente
+modelos/sam3.pt
+modelos/sam3.1_multiplex.pt
+
 # Saídas e datasets
 seafloor_output/
 seafloor_training_data/

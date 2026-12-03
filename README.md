@@ -90,8 +90,11 @@ python main.py
 #### **SAM Segmentation**
 - Press `A` to toggle hover segmentation mode
 - Move mouse over video — SAM generates mask preview in real-time
-- Click to confirm and save segmentation mask
+- Left-click to add positive points; right-click to add negative points and refine the preview
+- Press `Enter` to confirm and save, or `Esc` to cancel
 - Supports both video and dataset (image) modes
+- From the **Annotation** menu, choose **Segment with text (SAM 3)** to enter a concept and find all matching instances in the current image
+- Text prompts require gated SAM 3 weights: request access from [Hugging Face](https://huggingface.co/facebook/sam3), download `sam3.1_multiplex.pt` (or `sam3.pt`), and place it in `modelos/`
 
 #### **Manual Bounding Boxes**
 - Press `M` to enable manual annotation mode

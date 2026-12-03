@@ -11,10 +11,12 @@ class VideoLabel(QLabel):
     hover_point = pyqtSignal(int, int, int)  # x, y, frame_num (coordenadas do frame original)
     hover_cleared = pyqtSignal()
     mask_confirmed = pyqtSignal(dict)  # Máscara confirmada pelo clique
+    sam_prompt_points_changed = pyqtSignal(object, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.drawing_enabled = False
         self.hover_segmentation_enabled = False  # Modo hover-to-segment (SAM)
         self.current_class = None
@@ -59,6 +61,8 @@ class VideoLabel(QLabel):
         self.preview_mask_border = QColor(0, 200, 255, 220)
         self.preview_active = False
         self.last_hover_pos = None
+        self.sam_refinement_points = []
+        self.sam_refinement_frame = None
         self.hover_debounce_timer = QTimer(self)
         self.hover_debounce_timer.setSingleShot(True)
         self.hover_debounce_timer.timeout.connect(self._process_hover)
@@ -132,13 +136,18 @@ class VideoLabel(QLabel):
 
         return original_width, original_height
 
+    def _get_displayed_frame_dimensions(self):
+        if self.original_width and self.original_height:
+            return self.original_width, self.original_height
+        return self._get_original_dimensions()
+
     def _widget_to_frame_coords(self, widget_pos):
         video_rect = self.get_video_rect()
         if not video_rect or video_rect.width() == 0 or video_rect.height() == 0:
             return None
 
         rel_pos = widget_pos - video_rect.topLeft()
-        original_width, original_height = self._get_original_dimensions()
+        original_width, original_height = self._get_displayed_frame_dimensions()
 
         frame_x = int(rel_pos.x() * (original_width / video_rect.width()))
         frame_y = int(rel_pos.y() * (original_height / video_rect.height()))
@@ -177,12 +186,25 @@ class VideoLabel(QLabel):
         if not video_rect.contains(pos):
             return
 
-        if event.button() == Qt.MouseButton.LeftButton:
-            # HOVER MODE: clique confirma a máscara preview
-            if self.hover_segmentation_enabled and self.preview_active and self.preview_mask is not None:
-                self._confirm_preview_mask()
-                return
+        if self.hover_segmentation_enabled and event.button() in (
+            Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton
+        ):
+            frame_coords = self._widget_to_frame_coords(pos)
+            if frame_coords:
+                self.setFocus()
+                self.hover_debounce_timer.stop()
+                if self.sam_refinement_frame != self.current_frame_num:
+                    self.sam_refinement_points = []
+                    self.sam_refinement_frame = self.current_frame_num
+                label = 1 if event.button() == Qt.MouseButton.LeftButton else 0
+                self.sam_refinement_points.append((*frame_coords, label))
+                self.sam_prompt_points_changed.emit(
+                    self.sam_refinement_points.copy(), self.current_frame_num
+                )
+                self.update()
+            return
 
+        if event.button() == Qt.MouseButton.LeftButton:
             # MANUAL DRAWING MODE
             if self.drawing_enabled:
                 adjusted_pos = pos - video_rect.topLeft()
@@ -195,14 +217,32 @@ class VideoLabel(QLabel):
                 return
 
         if event.button() == Qt.MouseButton.RightButton:
-            if self.hover_segmentation_enabled and self.preview_active:
-                self._clear_preview()
-                return
             self.delete_annotation_at(pos, video_rect)
+
+    def keyPressEvent(self, event):
+        if self.hover_segmentation_enabled:
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if self.preview_active and self.preview_mask is not None:
+                    self._confirm_preview_mask()
+                    event.accept()
+                    return
+            elif event.key() == Qt.Key.Key_Escape:
+                self._clear_preview()
+                event.accept()
+                return
+
+        super().keyPressEvent(event)
 
     def _confirm_preview_mask(self):
         main_window = self.window()
-        original_width, original_height = self._get_original_dimensions()
+        original_width, original_height = self._get_displayed_frame_dimensions()
+
+        if (
+            self.sam_refinement_points
+            and self.sam_refinement_frame != self.current_frame_num
+        ):
+            self._clear_preview()
+            return
 
         if self.preview_mask is None:
             return
@@ -230,7 +270,10 @@ class VideoLabel(QLabel):
         main_contour = max(contours, key=lambda c: len(c))
 
         h, w = self.preview_mask.shape[:2]
-        normalized_coords = [(float(y)/h, float(x)/w) for x, y in main_contour]
+        # find_contours devolve (linha, coluna) = (y, x).
+        # CONVENÇÃO ÚNICA: polygon = [(x, y), ...] em PIXELS absolutos da imagem.
+        # A normalização (x/w, y/h) só acontece ao gravar o .txt.
+        polygon_px = [(float(col), float(row)) for row, col in main_contour]
 
         # Calcular bbox a partir da máscara para compatibilidade com o dock
         ys, xs = np.where(self.preview_mask > 0)
@@ -258,7 +301,7 @@ class VideoLabel(QLabel):
             "timestamp": main_window.get_video_timestamp(main_window.current_frame_num),
             "video_path": main_window.video_path or "Live",
             "mask": self.preview_mask.copy(),
-            "polygon": normalized_coords,
+            "polygon": polygon_px,
             "frame_source": (main_window.video_path, main_window.current_frame_num),
             "frame_dimensions": f"{original_width}x{original_height}",
             "bbox_id": str(uuid.uuid4())[:8],
@@ -293,6 +336,8 @@ class VideoLabel(QLabel):
         self.preview_mask = None
         self.preview_active = False
         self.last_hover_pos = None
+        self.sam_refinement_points = []
+        self.sam_refinement_frame = None
         self.hover_cleared.emit()
         self.update()
 
@@ -340,6 +385,12 @@ class VideoLabel(QLabel):
 
         # 2. Modo Hover SAM
         if self.hover_segmentation_enabled:
+            if (
+                self.sam_refinement_points
+                and self.sam_refinement_frame != self.current_frame_num
+            ):
+                self._clear_preview()
+
             if video_rect and video_rect.contains(pos):
                 # Cross normal durante hover, ampulheta enquanto processa
                 if self.sam_processing:
@@ -347,14 +398,17 @@ class VideoLabel(QLabel):
                 else:
                     self.setCursor(self.cursor_sam)
 
-                frame_coords = self._widget_to_frame_coords(pos)
-                if frame_coords:
-                    self.last_hover_pos = frame_coords
+                if not self.sam_refinement_points:
+                    frame_coords = self._widget_to_frame_coords(pos)
+                    if frame_coords:
+                        self.last_hover_pos = frame_coords
+                        self.hover_debounce_timer.stop()
+                        self.hover_debounce_timer.start(self.hover_delay_ms)
+                else:
                     self.hover_debounce_timer.stop()
-                    self.hover_debounce_timer.start(self.hover_delay_ms)
             else:
                 self.setCursor(self.cursor_default)
-                if self.preview_active:
+                if self.preview_active and not self.sam_refinement_points:
                     self._clear_preview()
             return  # Importante: return aqui para não processar drawing
 
@@ -383,7 +437,11 @@ class VideoLabel(QLabel):
         self.update()
 
     def _process_hover(self):
-        if self.last_hover_pos and self.hover_segmentation_enabled:
+        if (
+            self.last_hover_pos
+            and self.hover_segmentation_enabled
+            and not self.sam_refinement_points
+        ):
             x, y = self.last_hover_pos
             # Usar o frame_num atual do VideoLabel (que deve estar sincronizado com VideoAnnotator)
             self.hover_point.emit(x, y, self.current_frame_num)
@@ -401,6 +459,7 @@ class VideoLabel(QLabel):
                 self.preview_mask = None
                 self.preview_active = False
                 self.last_hover_pos = None
+                self.update()
                 return
 
             self.preview_mask = mask
@@ -734,7 +793,46 @@ class VideoLabel(QLabel):
             )
             painter.drawRect(rect)
 
+        self._draw_sam_prompt_points(painter, video_rect)
         painter.end()
+
+    def _draw_sam_prompt_points(self, painter, video_rect):
+        if not self.sam_refinement_points:
+            return
+
+        original_width, original_height = self._get_displayed_frame_dimensions()
+        if not original_width or not original_height:
+            return
+
+        for x, y, label in self.sam_refinement_points:
+            point = QPointF(
+                video_rect.left() + x * video_rect.width() / original_width,
+                video_rect.top() + y * video_rect.height() / original_height,
+            )
+            color = QColor(50, 230, 90) if label == 1 else QColor(255, 65, 65)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(0, 0, 0, 220), 4))
+            painter.drawEllipse(point, 8, 8)
+            painter.setPen(QPen(color, 3))
+            painter.drawEllipse(point, 8, 8)
+            if label == 1:
+                painter.drawLine(
+                    QPointF(point.x() - 4, point.y()),
+                    QPointF(point.x() + 4, point.y()),
+                )
+                painter.drawLine(
+                    QPointF(point.x(), point.y() - 4),
+                    QPointF(point.x(), point.y() + 4),
+                )
+            else:
+                painter.drawLine(
+                    QPointF(point.x() - 4, point.y() - 4),
+                    QPointF(point.x() + 4, point.y() + 4),
+                )
+                painter.drawLine(
+                    QPointF(point.x() - 4, point.y() + 4),
+                    QPointF(point.x() + 4, point.y() - 4),
+                )
 
     def _draw_preview_mask(self, painter, video_rect):
         if self.preview_mask is None:
@@ -786,10 +884,14 @@ class VideoLabel(QLabel):
         font.setPixelSize(14)
         font.setBold(True)
         painter.setFont(font)
+        texts = getattr(self.window(), "texts", {})
         painter.drawText(
             video_rect.left() + 10,
             video_rect.top() + 25,
-            "Clique para confirmar | Botão direito para cancelar"
+            texts.get(
+                "sam_preview_help",
+                "Left: positive | Right: negative | Enter: confirm | Esc: cancel",
+            ),
         )
 
     def _draw_confirmed_mask(self, painter, video_rect, mask_data):
@@ -816,13 +918,19 @@ class VideoLabel(QLabel):
             interpolation=cv2.INTER_NEAREST
         )
 
-        overlay = QImage(video_rect.width(), video_rect.height(), QImage.Format.Format_ARGB32)
-        overlay.fill(Qt.GlobalColor.transparent)
-
-        for y in range(mask_resized.shape[0]):
-            for x in range(mask_resized.shape[1]):
-                if mask_resized[y, x] > 0:
-                    overlay.setPixelColor(x, y, color)
+        overlay_pixels = np.zeros(
+            (video_rect.height(), video_rect.width(), 4), dtype=np.uint8
+        )
+        overlay_pixels[mask_resized > 0] = (
+            color.red(), color.green(), color.blue(), color.alpha()
+        )
+        overlay = QImage(
+            overlay_pixels.data,
+            video_rect.width(),
+            video_rect.height(),
+            overlay_pixels.strides[0],
+            QImage.Format.Format_RGBA8888,
+        ).copy()
 
         painter.drawImage(video_rect.topLeft(), overlay)
 
@@ -937,8 +1045,13 @@ class VideoLabel(QLabel):
             if cls not in class_to_id:
                 class_to_id[cls] = len(class_to_id)
         
-        ow = self.original_width or 640
-        oh = self.original_height or 480
+        ow, oh = self.original_width, self.original_height
+        if not ow or not oh:
+            _img = cv2.imread(str(img_path))
+            if _img is not None:
+                oh, ow = _img.shape[:2]
+            else:
+                ow, oh = 640, 480
         
         # Separar anotações por tipo
         frame_anns = self.frame_annotations.get(frame_num, [])
@@ -973,17 +1086,27 @@ class VideoLabel(QLabel):
         # === SALVAR SEGMENTAÇÃO (polygon) ===
         # Segmentações podem estar em frame_annotations (type=segmentation) ou confirmed_masks
         lines_seg = []
-        all_seg = seg_anns + mask_anns
+        # Anotações importadas ficam em frame_annotations E confirmed_masks:
+        # deduplica por bbox_id para não gravar a mesma linha duas vezes.
+        all_seg, _seen = [], set()
+        for _a in seg_anns + mask_anns:
+            _id = _a.get("bbox_id") or id(_a)
+            if _id in _seen:
+                continue
+            _seen.add(_id)
+            all_seg.append(_a)
         
         for ann in all_seg:
             cls_name = ann.get("class", "unknown")
             class_id = class_to_id.get(cls_name, hash(cls_name) % 1000)
             
-            # Tentar usar polygon normalizado se existir
+            # polygon = [(x, y), ...] em pixels -> YOLO-seg: x/w y/h normalizados
             if "polygon" in ann and ann["polygon"]:
-                poly = ann["polygon"]
-                # polygon é lista de (y, x) normalizado 0-1 do skimage
-                coords = " ".join([f"{float(y):.6f} {float(x):.6f}" for y, x in poly])
+                coords = " ".join(
+                    f"{min(1.0, max(0.0, float(px) / ow)):.6f} "
+                    f"{min(1.0, max(0.0, float(py) / oh)):.6f}"
+                    for px, py in ann["polygon"]
+                )
                 lines_seg.append(f"{class_id} {coords}")
             elif "mask" in ann and ann["mask"] is not None:
                 # Extrair contorno da máscara binária
@@ -991,6 +1114,7 @@ class VideoLabel(QLabel):
                     mask = ann["mask"]
                     if mask.dtype != np.uint8:
                         mask = (mask > 0.5).astype(np.uint8)
+                    mh, mw = mask.shape[:2]  # contorno está em pixels da máscara
                     
                     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                     if contours:
@@ -1003,10 +1127,10 @@ class VideoLabel(QLabel):
                         # Normalizar e formatar
                         coords = []
                         for pt in approx:
-                            nx = pt[0][0] / ow
-                            ny = pt[0][1] / oh
-                            coords.append(f"{ny:.6f}")
+                            nx = pt[0][0] / mw
+                            ny = pt[0][1] / mh
                             coords.append(f"{nx:.6f}")
+                            coords.append(f"{ny:.6f}")
                         
                         lines_seg.append(f"{class_id} " + " ".join(coords))
                 except:

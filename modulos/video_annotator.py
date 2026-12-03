@@ -44,6 +44,7 @@ from .taxon_grid import TaxonGrid
 from .detection_thread import DetectionThread
 from .training_wizard import TrainingWizard
 from .sam2_thread import SAM2Thread
+from .sam3_text_thread import SAM3TextThread
 from .taxonomy_enrichment import TaxonomyEnrichmentDialog
 from .utils import resource_path
 from .seafloor_classifier import (
@@ -207,6 +208,8 @@ class VideoAnnotator(QMainWindow):
 
         # --- SAM 2 ---
         self.sam2_thread = None
+        self.sam3_text_thread = None
+        self.sam3_text_busy = False
         self.sam2_masks = {}
         self.current_sam2_mask = None
         self.hover_segmentation_mode = False
@@ -826,6 +829,12 @@ class VideoAnnotator(QMainWindow):
             act.triggered.connect(callback)
             annotation_menu.addAction(act)
 
+        self.sam3_text_action = QAction(
+            self.texts["segment_with_sam3_text"], self
+        )
+        self.sam3_text_action.triggered.connect(self.segment_with_text_prompt)
+        annotation_menu.addAction(self.sam3_text_action)
+
     def _create_training_menu(self, menubar):
         training_menu = menubar.addMenu(self.texts["train"])
         actions = [
@@ -1334,8 +1343,10 @@ class VideoAnnotator(QMainWindow):
         """Exibe um frame (numpy array ou QPixmap) no video_label."""
         try:
             if isinstance(frame, np.ndarray):
-                frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
                 h, w = frame.shape[:2]
+                self.video_label.original_width = w
+                self.video_label.original_height = h
+                frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
                 self.video_label._aspect_ratio = w / h
                 bytes_per_line = 3 * w
                 q_img = QImage(frame.data, w, h, bytes_per_line, QImage.Format.Format_RGB888)
@@ -1523,6 +1534,19 @@ class VideoAnnotator(QMainWindow):
         return bool(self.live_mode and self.cap is not None and self.cap.isOpened()
                     and self.current_frame is not None)
 
+    def _show_annotation_instructions(self, instruction_key):
+        message = self.texts[instruction_key]
+        if self.dataset_mode:
+            message = "\n\n".join((
+                message,
+                self.texts["dataset_annotation_navigation_help"],
+            ))
+        QMessageBox.information(
+            self,
+            self.texts["annotation_instructions_title"],
+            message,
+        )
+
     def enable_manual_annotation(self):
         """Ativa/desativa modo de anotação manual (bounding boxes)."""
         # Só permite ATIVAR a anotação manual se houver mídia carregada
@@ -1554,6 +1578,7 @@ class VideoAnnotator(QMainWindow):
                     return
             self.annotate_button.setStyleSheet(ACTIVE_BTN_STYLE)
             self.set_status_message("manual_annotation_on")
+            self._show_annotation_instructions("bbox_annotation_help")
         else:
             self.annotate_button.setStyleSheet(self._get_button_style())
             self.set_status_message("manual_annotation_off")
@@ -2545,8 +2570,19 @@ class VideoAnnotator(QMainWindow):
         return (classes, class_id_map) if classes else (["unknown"], {})
 
     def _load_annotations_from_labels(self, image_files, labels_dir, class_id_map):
-        """Carrega anotações YOLO dos arquivos .txt para memória."""
+        """Carrega anotações YOLO (detecção ou segmentação) dos .txt para memória.
+
+        Coordenadas ficam SEMPRE em pixels absolutos da imagem original:
+        - bbox:  x1, y1, x2, y2  (int, pixels)
+        - seg:   polygon = [(x, y), ...]  (float, pixels)  ← corrigido
+        - seg:   mask = np.uint8 (h, w)   ← fonte de verdade do desenho
+
+        O _draw_confirmed_mask desenha a partir da mask; o polygon é usado
+        apenas para re-salvar o .txt em _save_frame_labels_to_disk.
+        """
         valid_count = 0
+        self.video_label.confirmed_masks = {}
+
         for dataset_idx, (img_path, split) in enumerate(image_files):
             img_path_obj = Path(img_path)
             label_file = labels_dir / split / f"{img_path_obj.stem}.txt"
@@ -2566,37 +2602,83 @@ class VideoAnnotator(QMainWindow):
                         if not line:
                             continue
                         parts = line.split()
-                        if len(parts) != 5:
+                        if len(parts) < 5:
                             continue
                         try:
                             class_id = int(parts[0])
-                            x_center, y_center, width, height = map(float, parts[1:5])
+                            coords = [float(v) for v in parts[1:]]
                         except (ValueError, IndexError):
                             continue
+                        class_name = class_id_map.get(class_id, f"class_{class_id}")
 
-                        x1 = int((x_center - width / 2) * w)
-                        y1 = int((y_center - height / 2) * h)
-                        x2 = int((x_center + width / 2) * w)
-                        y2 = int((y_center + height / 2) * h)
-                        x1, y1 = max(0, x1), max(0, y1)
-                        x2, y2 = min(w - 1, x2), min(h - 1, y2)
-                        if x2 <= x1 or y2 <= y1:
+                        if len(coords) >= 6 and len(coords) % 2 == 0:
+                            # ── SEGMENTAÇÃO (YOLO-seg) ──
+                            # YOLO-seg: x1 y1 x2 y2 ...  (x=horizontal, y=vertical)
+                            pts_px = [(coords[i] * w, coords[i + 1] * h)
+                                    for i in range(0, len(coords), 2)]
+
+                            xs = [p[0] for p in pts_px]
+                            ys = [p[1] for p in pts_px]
+                            x1, y1 = max(0, int(min(xs))), max(0, int(min(ys)))
+                            x2, y2 = min(w - 1, int(max(xs))), min(h - 1, int(max(ys)))
+                            if x2 <= x1 or y2 <= y1:
+                                continue
+
+                            # rasterizar em (h, w) usando (x, y) — cv2 espera (x, y)
+                            mask = np.zeros((h, w), dtype=np.uint8)
+                            poly_px = np.array(
+                                [[int(round(px)), int(round(py))] for px, py in pts_px],
+                                dtype=np.int32
+                            )
+                            cv2.fillPoly(mask, [poly_px], 1)
+
+                            annotation = {
+                                "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+                                "label": class_name, "class": class_name,
+                                "confidence": 1.0, "type": "segmentation",
+                                # polygon em PIXELS, (x, y) — consistente com o SAM em _confirm_preview_mask
+                                "polygon": pts_px,
+                                "mask": mask,
+                                "frame_number": dataset_idx,
+                                "video_path": str(img_path), "timestamp": "00:00:00",
+                                "frame_source": (str(img_path), dataset_idx),
+                                "frame_dimensions": f"{w}x{h}",
+                                "bbox_id": str(uuid.uuid4())[:8]
+                            }
+                            frame_annotations.append(annotation)
+                            self.all_detections.append(annotation)
+
+                            # confirmed_masks → paintEvent desenha
+                            self.video_label.confirmed_masks.setdefault(
+                                dataset_idx, []
+                            ).append(annotation)
+
+                        elif len(coords) == 4:
+                            # ── DETECÇÃO (YOLO-det) ──
+                            x_center, y_center, width, height = coords
+                            x1 = int((x_center - width / 2) * w)
+                            y1 = int((y_center - height / 2) * h)
+                            x2 = int((x_center + width / 2) * w)
+                            y2 = int((y_center + height / 2) * h)
+                            x1, y1 = max(0, x1), max(0, y1)
+                            x2, y2 = min(w - 1, x2), min(h - 1, y2)
+                            if x2 <= x1 or y2 <= y1:
+                                continue
+                            annotation = {
+                                "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+                                "label": class_name, "class": class_name,
+                                "confidence": 1.0, "type": "manual",
+                                "frame_number": dataset_idx,
+                                "video_path": str(img_path), "timestamp": "00:00:00",
+                                "frame_source": (str(img_path), dataset_idx),
+                                "frame_dimensions": f"{w}x{h}",
+                                "bbox_id": str(uuid.uuid4())[:8]
+                            }
+                            frame_annotations.append(annotation)
+                            self.all_detections.append(annotation)
+                        else:
                             continue
 
-                        # >>> lookup direto pelo ID numérico do YAML <<<
-                        class_name = class_id_map.get(class_id, f"class_{class_id}")
-                        annotation = {
-                            "x1": x1, "y1": y1, "x2": x2, "y2": y2,
-                            "label": class_name, "class": class_name,
-                            "confidence": 1.0, "type": "manual",
-                            "frame_number": dataset_idx,
-                            "video_path": str(img_path), "timestamp": "00:00:00",
-                            "frame_source": (str(img_path), dataset_idx),
-                            "frame_dimensions": f"{w}x{h}",
-                            "bbox_id": str(uuid.uuid4())[:8]
-                        }
-                        self.all_detections.append(annotation)
-                        frame_annotations.append(annotation)
                         valid_count += 1
 
                 if frame_annotations:
@@ -2610,23 +2692,44 @@ class VideoAnnotator(QMainWindow):
     def _setup_imported_dataset(self, classes, total_images, valid_annotations):
         """Configura UI após importação bem-sucedida."""
         first_path = self.dataset_frames[0][0]
+
+        # 1) carrega o vídeo (zera active_annotations porque ainda não estamos em dataset_mode)
         self.start_video(first_path)
+
+        # 2) ativa modo dataset ANTES de qualquer outra coisa
+        self.dataset_mode = True
+        self.video_label.dataset_mode = True
+
+        # 3) sincroniza índices
         self.current_frame_num = 0
         self.sync_frame_num()
         self.total_frames = len(self.dataset_frames)
         self.paused = True
-        self.dataset_mode = True
-        self.video_label.dataset_mode = True
         self.dataset_index = 0
         self.video_label.current_frame_num = 0
+
+        # 4) carrega o frame 0 como dataset (define original_width/height do VideoLabel)
+        self.load_dataset_frame(0)
         self.video_label.update_active_annotations()
+        self.video_label.update()
+
+        # 5) classes e grid
         self.custom_classes = classes
         self.refresh_taxon_grid()
+
+        # 6) dock de detecções
         self.detections_dock.all_detections = self.all_detections.copy()
         self.detections_dock.apply_filters()
+
+        # 7) resumo
+        n_seg = sum(1 for a in self.all_detections if a.get("type") == "segmentation")
+        n_box = sum(1 for a in self.all_detections if a.get("type") == "manual")
         self.set_status_message("dataset_imported", total_images, valid_annotations)
-        self.show_info_message("dataset_ready", "dataset_import_success",
-                               total_images, ', '.join(classes), valid_annotations)
+        self.show_info_message(
+            "dataset_ready", "dataset_import_success",
+            total_images,
+            ', '.join(classes),
+            f"{valid_annotations} ({n_seg} seg, {n_box} box)")
 
     # -------------------------------------------------------------------------
     # TREINAMENTO YOLO
@@ -2949,6 +3052,7 @@ class VideoAnnotator(QMainWindow):
             self.sam_button.setStyleSheet(SAM_BTN_ACTIVE_STYLE)
             self.set_status_message("hover_segmentation_on")
             self._connect_sam_signals()
+            self._show_annotation_instructions("sam_annotation_help")
         else:
             self.video_label.hover_segmentation_enabled = False
             self.video_label._clear_preview()
@@ -2963,6 +3067,7 @@ class VideoAnnotator(QMainWindow):
             (self.video_label.hover_point, self.on_hover_point),
             (self.video_label.hover_cleared, self.on_hover_cleared),
             (self.video_label.mask_confirmed, self.on_mask_confirmed),
+            (self.video_label.sam_prompt_points_changed, self.on_sam_prompt_points_changed),
         ]:
             try:
                 signal.disconnect(slot)
@@ -2976,6 +3081,7 @@ class VideoAnnotator(QMainWindow):
             (self.video_label.hover_point, self.on_hover_point),
             (self.video_label.hover_cleared, self.on_hover_cleared),
             (self.video_label.mask_confirmed, self.on_mask_confirmed),
+            (self.video_label.sam_prompt_points_changed, self.on_sam_prompt_points_changed),
         ]:
             try:
                 signal.disconnect(slot)
@@ -2984,6 +3090,8 @@ class VideoAnnotator(QMainWindow):
 
     def on_hover_point(self, x, y, frame_num):
         if not self.hover_segmentation_mode:
+            return
+        if self.video_label.sam_refinement_points:
             return
 
         actual_frame = getattr(self, 'dataset_index', 0) if getattr(self, 'dataset_mode', False) else self.current_frame_num
@@ -3001,6 +3109,39 @@ class VideoAnnotator(QMainWindow):
             prompt_type="points", preview=True
         )
 
+    def on_sam_prompt_points_changed(self, prompt_points, frame_num):
+        if not self.hover_segmentation_mode:
+            return
+
+        actual_frame = (
+            getattr(self, 'dataset_index', 0)
+            if getattr(self, 'dataset_mode', False)
+            else self.current_frame_num
+        )
+        if frame_num != actual_frame:
+            return
+
+        frame = self._get_frame_for_sam()
+        if frame is None:
+            return
+
+        h, w = frame.shape[:2]
+        points = [
+            [float(max(0, min(int(x), w - 1))), float(max(0, min(int(y), h - 1)))]
+            for x, y, _ in prompt_points
+        ]
+        point_labels = [int(label) for _, _, label in prompt_points]
+
+        self.video_label.set_sam_processing(True)
+        self.sam2_thread.set_frame_and_prompts(
+            frame,
+            actual_frame,
+            points,
+            prompt_type="points",
+            preview=True,
+            point_labels=point_labels,
+        )
+
     def on_hover_cleared(self):
         pass
 
@@ -3012,6 +3153,20 @@ class VideoAnnotator(QMainWindow):
         current = getattr(self, 'dataset_index', 0) if getattr(self, 'dataset_mode', False) else self.current_frame_num
         if frame_num != current:
             return
+        if self.video_label.sam_refinement_points:
+            expected_points = [
+                [float(x), float(y)]
+                for x, y, _ in self.video_label.sam_refinement_points
+            ]
+            expected_labels = [
+                int(label)
+                for _, _, label in self.video_label.sam_refinement_points
+            ]
+            if (
+                mask_data.get("prompts") != expected_points
+                or mask_data.get("point_labels") != expected_labels
+            ):
+                return
         self.video_label.set_preview_mask(mask_data)
 
     def on_mask_confirmed(self, seg_annotation):
@@ -3021,6 +3176,200 @@ class VideoAnnotator(QMainWindow):
         self.segmentation_annotations.append(seg_annotation)
         self.set_status_message("segmentation_confirmed",
                                 seg_annotation.get("class", self.texts.get("unknown", "Unknown")))
+
+    def segment_with_text_prompt(self):
+        if self.sam3_text_busy:
+            return
+
+        model_dir = Path(resource_path("modelos"))
+        model_path = model_dir / "sam3.1_multiplex.pt"
+        if not model_path.exists():
+            sam3_path = model_dir / "sam3.pt"
+            if sam3_path.exists():
+                model_path = sam3_path
+        if not model_path.exists():
+            QMessageBox.warning(
+                self,
+                self.texts["sam3_text_title"],
+                self.texts["sam3_weights_missing"].format(model_path),
+            )
+            return
+
+        if not self._has_media_loaded():
+            QMessageBox.warning(
+                self,
+                self.texts["warning"],
+                self.texts.get("no_media_loaded", "Load an image or video first."),
+            )
+            return
+
+        prompt_label = self.texts["sam3_text_input"]
+        if self.dataset_mode:
+            prompt_label += "\n\n" + self.texts["dataset_annotation_navigation_help"]
+
+        prompt, accepted = QInputDialog.getText(
+            self,
+            self.texts["sam3_text_title"],
+            prompt_label,
+            text=self.video_label.current_class or "",
+        )
+        prompt = prompt.strip()
+        if not accepted or not prompt:
+            return
+
+        frame = self._get_frame_for_sam()
+        if frame is None:
+            QMessageBox.warning(
+                self,
+                self.texts["sam3_text_title"],
+                self.texts["sam3_text_frame_unavailable"],
+            )
+            return
+
+        if self.hover_segmentation_mode:
+            self.toggle_hover_segmentation()
+        if self.video_label.drawing_enabled:
+            self.enable_manual_annotation()
+        if not self.live_mode:
+            self._pause_for_operation()
+
+        frame_num = (
+            self.dataset_index if self.dataset_mode else self.current_frame_num
+        )
+        class_name = self.video_label.current_class or prompt
+        if self.sam3_text_thread is None or not self.sam3_text_thread.isRunning():
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            self.sam3_text_thread = SAM3TextThread(
+                model_path, device, self
+            )
+            self.sam3_text_thread.results_ready.connect(
+                self.on_sam3_text_results
+            )
+            self.sam3_text_thread.error.connect(self.on_sam3_text_error)
+
+        self.sam3_text_busy = True
+        self.sam3_text_action.setEnabled(False)
+        self.set_status_message("sam3_text_processing", prompt)
+        self.sam3_text_thread.set_request(
+            frame, frame_num, prompt, class_name
+        )
+        if not self.sam3_text_thread.isRunning():
+            self.sam3_text_thread.start()
+
+    def on_sam3_text_error(self, error):
+        self.sam3_text_busy = False
+        self.sam3_text_action.setEnabled(True)
+        self.set_status_message("sam3_text_error", error)
+
+    def on_sam3_text_results(
+        self, masks, scores, frame, frame_num, prompt, class_name
+    ):
+        self.sam3_text_busy = False
+        self.sam3_text_action.setEnabled(True)
+
+        current_frame = (
+            self.dataset_index if self.dataset_mode else self.current_frame_num
+        )
+        if frame_num != current_frame:
+            return
+
+        annotations = self._build_sam3_text_annotations(
+            masks, scores, frame, frame_num, prompt, class_name
+        )
+        if not annotations:
+            self.set_status_message("sam3_text_no_results", prompt)
+            return
+
+        reply = QMessageBox.question(
+            self,
+            self.texts["sam3_text_title"],
+            self.texts["sam3_text_confirm"].format(len(annotations), prompt),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            self.set_status_message("sam3_text_cancelled")
+            return
+
+        self.video_label.confirmed_masks.setdefault(frame_num, []).extend(
+            annotations
+        )
+        for annotation in annotations:
+            self.on_mask_confirmed(annotation)
+            self.add_manual_annotation_to_history(annotation)
+        self.video_label.update()
+        self.set_status_message(
+            "sam3_text_completed", len(annotations), prompt
+        )
+
+    def _build_sam3_text_annotations(
+        self, masks, scores, frame, frame_num, prompt, class_name
+    ):
+        frame_height, frame_width = frame.shape[:2]
+        frame_source = (self.video_path or "Live", self.current_frame_num)
+        video_path = self.video_path or "Live"
+        image_name = None
+
+        if self.dataset_mode and self.dataset_frames:
+            image_path = self.dataset_frames[frame_num][0]
+            frame_source = (image_path, frame_num)
+            video_path = "Live"
+            image_name = Path(image_path).name
+
+        annotations = []
+        for index, raw_mask in enumerate(masks):
+            mask = (np.asarray(raw_mask) > 0).astype(np.uint8)
+            if mask.ndim != 2:
+                continue
+            if mask.shape != (frame_height, frame_width):
+                mask = cv2.resize(
+                    mask,
+                    (frame_width, frame_height),
+                    interpolation=cv2.INTER_NEAREST,
+                )
+            ys, xs = np.where(mask)
+            if xs.size == 0:
+                continue
+
+            contours, _ = cv2.findContours(
+                mask.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+            )
+            if not contours:
+                continue
+            contour = max(contours, key=cv2.contourArea)
+            polygon = [
+                (float(x), float(y))
+                for x, y in contour.reshape(-1, 2)
+            ]
+            if len(polygon) < 3:
+                continue
+
+            confidence = float(scores[index]) if index < len(scores) else 1.0
+            annotation = {
+                "type": "segmentation",
+                "class": class_name,
+                "confidence": confidence,
+                "frame_number": frame_num,
+                "timestamp": self.get_video_timestamp(self.current_frame_num),
+                "video_path": video_path,
+                "frame_source": frame_source,
+                "frame_dimensions": f"{frame_width}x{frame_height}",
+                "mask": mask,
+                "polygon": polygon,
+                "bbox_id": str(uuid.uuid4())[:8],
+                "source": "sam3_text",
+                "prompt": prompt,
+                "x1": int(xs.min()),
+                "y1": int(ys.min()),
+                "x2": int(xs.max()),
+                "y2": int(ys.max()),
+                "label": class_name,
+            }
+            if image_name is not None:
+                annotation["image_name"] = image_name
+            annotations.append(annotation)
+
+        return annotations
 
     def _get_frame_for_sam(self):
         """Obtém frame atual para processamento SAM (com cache)."""
@@ -3739,8 +4088,14 @@ class VideoAnnotator(QMainWindow):
                 new_lines = []
                 for ann in frames_dict[frame_num]:
                     class_id = class_to_id[ann["class"]]
+                    # polygon = [(x, y), ...] em PIXELS -> normaliza por (w, h)
+                    fh, fw = frame.shape[:2]
                     coords = ann["polygon"]
-                    line = f"{class_id} " + " ".join([f"{x:.6f} {y:.6f}" for x, y in coords])
+                    line = f"{class_id} " + " ".join(
+                        f"{min(1.0, max(0.0, float(x) / fw)):.6f} "
+                        f"{min(1.0, max(0.0, float(y) / fh)):.6f}"
+                        for x, y in coords
+                    )
                     new_lines.append(line)
 
                 with open(label_path, 'w') as f:
@@ -4374,6 +4729,7 @@ class VideoAnnotator(QMainWindow):
         self.dataset_frames = []
         self.all_detections = []
         frame_annotations = {}
+        confirmed_masks = {}
 
         for idx, img_path in enumerate(all_images):
             self.dataset_frames.append((img_path, idx, idx))
@@ -4442,14 +4798,24 @@ class VideoAnnotator(QMainWindow):
                                     # Converter para polygon absoluto
                                     polygon = []
                                     for i in range(0, len(coords), 2):
-                                        px = int(coords[i] * w)
-                                        py = int(coords[i + 1] * h)
-                                        polygon.append((px, py))
+                                        px = coords[i] * w
+                                        py = coords[i + 1] * h
+                                        polygon.append((px, py))  # pixels, (x, y)
 
                                     # Calcular bbox do polygon
                                     xs = [p[0] for p in polygon]
                                     ys = [p[1] for p in polygon]
-                                    x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+                                    x1, y1 = max(0, int(min(xs))), max(0, int(min(ys)))
+                                    x2, y2 = min(w - 1, int(max(xs))), min(h - 1, int(max(ys)))
+                                    if x2 <= x1 or y2 <= y1:
+                                        continue
+
+                                    mask = np.zeros((h, w), dtype=np.uint8)
+                                    polygon_px = np.array(
+                                        [[int(round(x)), int(round(y))] for x, y in polygon],
+                                        dtype=np.int32
+                                    )
+                                    cv2.fillPoly(mask, [polygon_px], 1)
 
                                     detection = {
                                         "x1": x1, "y1": y1, "x2": x2, "y2": y2,
@@ -4460,10 +4826,12 @@ class VideoAnnotator(QMainWindow):
                                         "frame_source": (img_path, idx),
                                         "frame_dimensions": f"{w}x{h}",
                                         "bbox_id": str(uuid.uuid4())[:8],
-                                        "polygon": [(y/h, x/w) for x, y in polygon],
+                                        "polygon": polygon,  # pixels, (x, y)
+                                        "mask": mask,
                                     }
                                     frame_dets.append(detection)
                                     self.all_detections.append(detection)
+                                    confirmed_masks.setdefault(idx, []).append(detection)
 
                         if frame_dets:
                             frame_annotations[idx] = frame_dets
@@ -4479,6 +4847,7 @@ class VideoAnnotator(QMainWindow):
 
         # IMPORTANTE: repopular frame_annotations DEPOIS do reset
         self.video_label.frame_annotations = frame_annotations
+        self.video_label.confirmed_masks = confirmed_masks
 
         # Atualizar dock
         self.detections_dock.all_detections = self.all_detections.copy()
@@ -4759,6 +5128,9 @@ class VideoAnnotator(QMainWindow):
         if self.sam2_thread is not None:
             self.sam2_thread.stop()
             self.sam2_thread.wait(2000)
+
+        if self.sam3_text_thread is not None:
+            self.sam3_text_thread.stop()
 
         if self.detection_thread is not None:
             self.detection_thread.stop()
