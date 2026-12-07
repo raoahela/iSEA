@@ -3,13 +3,14 @@ import cv2
 from PyQt6.QtCore import Qt, QRect, pyqtSignal
 from PyQt6.QtWidgets import (QDockWidget, QWidget, QVBoxLayout, QHBoxLayout,
                             QLabel, QComboBox, QDoubleSpinBox, QPushButton, QMessageBox,
-                            QListWidget, QGroupBox, QCompleter, QListWidgetItem, QDialog)
+                            QListWidget, QGroupBox, QCompleter, QListWidgetItem, QDialog, QMenu)
 from PyQt6.QtGui import QIcon, QColor, QPixmap, QPainter, QPen, QImage
 from .translations import TEXTS
 
 
 class DetectionsDockWidget(QDockWidget):
     detection_removed = pyqtSignal(object)
+    label_change_requested = pyqtSignal(object)
 
     def __init__(self, main_window):
         super().__init__(main_window.texts["history"], main_window)
@@ -84,6 +85,10 @@ class DetectionsDockWidget(QDockWidget):
             }
         """)
         
+        # Menu de contexto (botão direito) para trocar a label
+        self.detections_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.detections_list.customContextMenuRequested.connect(self._show_list_context_menu)
+
         # Main Layout
         main_layout.addWidget(self.filter_group)
         main_layout.addWidget(self.detections_list, 1)
@@ -133,6 +138,19 @@ class DetectionsDockWidget(QDockWidget):
             }
         """)
  
+
+    def _show_list_context_menu(self, pos):
+        item = self.detections_list.itemAt(pos)
+        if item is None:
+            return
+        detection = item.data(Qt.ItemDataRole.UserRole)
+        if not detection:
+            return
+        menu = QMenu(self)
+        act = menu.addAction(self.texts.get("change_label", "Change label..."))
+        chosen = menu.exec(self.detections_list.viewport().mapToGlobal(pos))
+        if chosen is act:
+            self.label_change_requested.emit(detection)
 
     def update_class_filter(self):
         current_text = self.class_filter.currentText()
@@ -345,7 +363,21 @@ class DetectionsDockWidget(QDockWidget):
 
         delete_btn.clicked.connect(lambda _=None, btn=delete_btn: self.delete_single_detection(btn))
 
+        # Botão de editar label (criado DEPOIS do delete_btn: delete_single_detection
+        # usa findChild(QPushButton), que devolve o primeiro criado)
+        edit_btn = QPushButton("✏️")
+        edit_btn.setToolTip(self.texts.get("change_label", "Change label..."))
+        edit_btn.setFixedSize(30, 30)
+        edit_btn.setStyleSheet("""
+            QPushButton { background: transparent; border: none; padding: 4px; }
+            QPushButton:hover { background: transparent; }
+        """)
+        edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        edit_btn.clicked.connect(
+            lambda _=None, d=detection: self.label_change_requested.emit(d))
+
         layout.addWidget(label, 1)  
+        layout.addWidget(edit_btn, 0, Qt.AlignmentFlag.AlignRight)
         layout.addWidget(delete_btn, 0, Qt.AlignmentFlag.AlignRight)
 
         widget.setLayout(layout)

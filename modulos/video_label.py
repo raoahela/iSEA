@@ -12,6 +12,7 @@ class VideoLabel(QLabel):
     hover_cleared = pyqtSignal()
     mask_confirmed = pyqtSignal(dict)  # Máscara confirmada pelo clique
     sam_prompt_points_changed = pyqtSignal(object, int)
+    label_change_requested = pyqtSignal(object)  # anotação cuja label deve ser trocada
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -157,9 +158,83 @@ class VideoLabel(QLabel):
 
         return frame_x, frame_y
 
+    def _annotation_at(self, pos):
+        """Retorna a anotação (bbox ou máscara) sob `pos` (coords do widget).
+        Em caso de sobreposição, escolhe a de menor área."""
+        video_rect = self.get_video_rect()
+        if not video_rect or not video_rect.contains(pos):
+            return None
+        coords = self._widget_to_frame_coords(pos)
+        if coords is None:
+            return None
+        fx, fy = coords
+        ow, oh = self._get_displayed_frame_dimensions()
+        if not ow or not oh:
+            return None
+
+        best, best_area = None, None
+
+        # bboxes (coordenadas em pixels do frame original)
+        for ann in self.active_annotations:
+            if ann.get("type") == "segmentation":
+                continue
+            try:
+                x1, y1, x2, y2 = (ann["x1"], ann["y1"], ann["x2"], ann["y2"])
+            except KeyError:
+                continue
+            if x1 <= fx <= x2 and y1 <= fy <= y2:
+                area = max(1, (x2 - x1) * (y2 - y1))
+                if best is None or area < best_area:
+                    best, best_area = ann, area
+
+        # máscaras confirmadas (mesmos frames que o paintEvent desenha)
+        if getattr(self, "dataset_mode", False):
+            frames = [self.current_frame_num]
+        else:
+            frames = [self.current_frame_num, self.current_frame_num - 1]
+        for fr in frames:
+            for m in self.confirmed_masks.get(fr, []):
+                mask = m.get("mask")
+                if mask is None:
+                    continue
+                mh, mw = mask.shape[:2]
+                mx = int(fx * mw / ow)
+                my = int(fy * mh / oh)
+                if 0 <= mx < mw and 0 <= my < mh and mask[my, mx] > 0:
+                    area = int((mask > 0).sum())
+                    if best is None or area < best_area:
+                        best, best_area = m, area
+        return best
+
+    def _request_label_change_at(self, pos):
+        ann = self._annotation_at(pos)
+        if ann is None:
+            return False
+        # adia p/ fora do evento do mouse (o diálogo é modal)
+        QTimer.singleShot(0, lambda a=ann: self.label_change_requested.emit(a))
+        return True
+
+    def mouseDoubleClickEvent(self, event):
+        # Duplo clique troca a label quando nenhuma ferramenta está ativa.
+        # (Com ferramenta ativa, use Ctrl+clique.)
+        if (event.button() == Qt.MouseButton.LeftButton
+                and not self.drawing_enabled
+                and not self.hover_segmentation_enabled):
+            if self._request_label_change_at(event.position().toPoint()):
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
     def mousePressEvent(self, event):
         video_rect = self.get_video_rect()
         pos = event.position().toPoint()
+
+        # Ctrl+clique esquerdo: trocar label da anotação sob o cursor (funciona em qualquer modo)
+        if (event.button() == Qt.MouseButton.LeftButton
+                and (event.modifiers() & Qt.KeyboardModifier.ControlModifier)):
+            if self._request_label_change_at(pos):
+                event.accept()
+                return
 
         # ===== NOVO: X das máscaras confirmadas (funciona SEMPRE, sem precisar de modo) =====
         if event.button() == Qt.MouseButton.LeftButton and video_rect and video_rect.contains(pos):

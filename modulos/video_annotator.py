@@ -139,6 +139,9 @@ VIDEO_EXTS = (".mp4", ".avi", ".mov", ".mkv", ".m4v", ".flv", ".wmv")
 MODEL_EXTS = "Model files (*.pt *.onnx *.engine);;PyTorch (*.pt);;ONNX (*.onnx);;TensorRT (*.engine)"
 CSV_EXTS = "CSV Files (*.csv);;All Files (*)"
 
+# Atalho do SAM 3 (segmentação por texto). "A" já é o SAM 2.
+SAM3_SHORTCUT = "Shift+A"
+
 SEAFLOOR_SHORTCUTS = {
     "S": "Sedimento",
     "F": "Coral_Fragmento",
@@ -340,6 +343,8 @@ class VideoAnnotator(QMainWindow):
         self.detections_dock = DetectionsDockWidget(self)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.detections_dock)
         self.detections_dock.detection_removed.connect(self.on_detection_removed) 
+        self.detections_dock.label_change_requested.connect(self.change_annotation_label)
+        self.video_label.label_change_requested.connect(self.change_annotation_label)
 
         # Layout lateral de botões
         button_frame = QFrame()
@@ -399,6 +404,7 @@ class VideoAnnotator(QMainWindow):
             ("detect", "detect_frame", "icons/detect_icon.png", self.detect_objects),
             ("annotate", "annotate_manual", "icons/annotate_icon.png", self.enable_manual_annotation),
             ("sam", "segment_with_sam2", "icons/sam_icon.png", self.toggle_hover_segmentation),
+            ("sam3", "segment_with_sam3_text", "icons/sam3_icon.png", self.segment_with_text_prompt),
             ("save", "save_annotations", "icons/save_icon.png", self.save_annotations),
             ("save_frame", "save_frame", "icons/save_frame_icon.png", self.save_current_frame_with_annotations),
             ("merge", "merge_annotations", "icons/merge_geo_icon.png", self.merge_annotations),
@@ -414,6 +420,10 @@ class VideoAnnotator(QMainWindow):
             btn.clicked.connect(callback)
             setattr(self, f"{name}_button", btn)
             self._toolbar_buttons.append(btn)
+
+        self.sam3_button.setToolTip(
+            f"{self.texts['segment_with_sam3_text']}")
+        self.sam3_button.setMinimumHeight(self.sam_button.sizeHint().height())
 
     def _apply_info_panel_style(self, color_hex=None):
         """Aplica estilo ao painel informativo. Texto sempre branco."""
@@ -832,6 +842,7 @@ class VideoAnnotator(QMainWindow):
         self.sam3_text_action = QAction(
             self.texts["segment_with_sam3_text"], self
         )
+        self.sam3_text_action.setShortcut(QKeySequence(SAM3_SHORTCUT))
         self.sam3_text_action.triggered.connect(self.segment_with_text_prompt)
         annotation_menu.addAction(self.sam3_text_action)
 
@@ -3248,7 +3259,7 @@ class VideoAnnotator(QMainWindow):
             self.sam3_text_thread.error.connect(self.on_sam3_text_error)
 
         self.sam3_text_busy = True
-        self.sam3_text_action.setEnabled(False)
+        self._set_sam3_enabled(False)
         self.set_status_message("sam3_text_processing", prompt)
         self.sam3_text_thread.set_request(
             frame, frame_num, prompt, class_name
@@ -3256,16 +3267,21 @@ class VideoAnnotator(QMainWindow):
         if not self.sam3_text_thread.isRunning():
             self.sam3_text_thread.start()
 
+    def _set_sam3_enabled(self, enabled):
+        """Mantém o item de menu (e atalho) e o botão do SAM 3 sincronizados."""
+        self.sam3_text_action.setEnabled(enabled)
+        self.sam3_button.setEnabled(enabled)
+
     def on_sam3_text_error(self, error):
         self.sam3_text_busy = False
-        self.sam3_text_action.setEnabled(True)
+        self._set_sam3_enabled(True)
         self.set_status_message("sam3_text_error", error)
 
     def on_sam3_text_results(
         self, masks, scores, frame, frame_num, prompt, class_name
     ):
         self.sam3_text_busy = False
-        self.sam3_text_action.setEnabled(True)
+        self._set_sam3_enabled(True)
 
         current_frame = (
             self.dataset_index if self.dataset_mode else self.current_frame_num
@@ -4431,6 +4447,156 @@ class VideoAnnotator(QMainWindow):
             self.detections_dock.remove_detection(ann)
 
     # -------------------------------------------------------------------------
+    # TROCA DE LABEL (YOLO / SAM 2 / SAM 3 / manual)
+    # -------------------------------------------------------------------------
+
+    def _available_class_names(self):
+        names = []
+
+        def add(n):
+            if n and n not in names:
+                names.append(n)
+
+        for n in self.taxon_grid._buttons.keys():
+            add(n)
+        if self.model:
+            try:
+                for n in self.model.names.values():
+                    add(n)
+            except Exception:
+                pass
+        for n in getattr(self, "custom_classes", []):
+            add(n)
+        return sorted(names, key=str.lower)
+
+    def change_annotation_label(self, annotation):
+        """Pergunta a nova label e a aplica à anotação/detecção (bbox ou máscara)."""
+        if not isinstance(annotation, dict):
+            return
+
+        old = annotation.get("class") or annotation.get("label") or ""
+        names = self._available_class_names()
+        if old and old not in names:
+            names.insert(0, old)
+        current_index = names.index(old) if old in names else 0
+
+        new, ok = QInputDialog.getItem(
+            self,
+            self.texts["change_label_title"],
+            self.texts["change_label_prompt"].format(old),
+            names, current_index, True,
+        )
+        new = new.strip()
+        if not ok or not new or new == old:
+            return
+
+        targets = [annotation]
+
+        # Detecções YOLO com tracking: oferece trocar o track inteiro
+        track_id = annotation.get("track_id")
+        if annotation.get("type") == "auto" and track_id is not None:
+            same_track = [
+                d for d in self.detections_dock.all_detections
+                if d is not annotation
+                and d.get("type") == "auto"
+                and d.get("track_id") == track_id
+                and d.get("class") == old
+            ]
+            if same_track:
+                reply = QMessageBox.question(
+                    self,
+                    self.texts["change_label_title"],
+                    self.texts["change_label_apply_track"].format(
+                        track_id, len(same_track), old),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if reply == QMessageBox.StandardButton.Yes:
+                    targets.extend(same_track)
+
+        self._apply_label_change(targets, old, new)
+
+    def _apply_label_change(self, targets, old, new):
+        vl = self.video_label
+        target_ids = {id(a) for a in targets}
+        bbox_keys = {
+            (a.get("bbox_id"), a.get("frame_number"))
+            for a in targets if a.get("bbox_id")
+        }
+
+        def matches(a):
+            return id(a) in target_ids or (
+                a.get("bbox_id") and (a.get("bbox_id"), a.get("frame_number")) in bbox_keys)
+
+        # Mesma anotação pode existir em vários contêineres (às vezes como cópia):
+        # atualiza por identidade e por bbox_id.
+        pools = [
+            targets,
+            vl.active_annotations,
+            getattr(self, "annotations", []),
+            getattr(self, "all_detections", []),
+            getattr(self, "segmentation_annotations", []),
+            getattr(self, "recorded_detections", []),
+            self.detections_dock.all_detections,
+        ]
+        pools += list(vl.frame_annotations.values())
+        pools += list(vl.confirmed_masks.values())
+        for pool in pools:
+            for a in pool:
+                if isinstance(a, dict) and matches(a):
+                    a["class"] = new
+                    a["label"] = new
+
+        self._register_class(new)
+
+        frames = {a.get("frame_number") for a in targets if a.get("frame_number") is not None}
+        self._sync_dataset_labels(frames, new)
+
+        self.detections_dock.update_class_filter()
+        self.detections_dock.apply_filters()
+        vl.update()
+        self.set_status_message("label_changed", old, new)
+
+    def _register_class(self, name):
+        """Garante que a nova label apareça no grid de taxons e nas classes customizadas."""
+        if name not in self.taxon_grid._buttons:
+            self.taxon_grid.add_taxon(name)
+        in_model = False
+        if self.model:
+            try:
+                in_model = name in self.model.names.values()
+            except Exception:
+                pass
+        if not in_model and name not in self.custom_classes:
+            self.custom_classes.append(name)
+
+    def _sync_dataset_labels(self, frames, new_class):
+        """No modo dataset, adiciona a classe ao dataset.yaml (sem apagar outras chaves,
+        como 'taxonomy') e regrava os .txt dos frames afetados."""
+        if not getattr(self, "dataset_mode", False) or not self.dataset_frames:
+            return
+        try:
+            root = Path(self.dataset_frames[0][0]).parent.parent.parent
+            yaml_path = root / "dataset.yaml"
+            if yaml_path.exists():
+                with open(yaml_path, "r") as f:
+                    data = yaml.safe_load(f) or {}
+                names = data.get("names", {})
+                if isinstance(names, list):
+                    names = {i: n for i, n in enumerate(names)}
+                if new_class not in [str(v) for v in names.values()]:
+                    next_id = max((int(k) for k in names), default=-1) + 1
+                    names[next_id] = new_class
+                    data["names"] = names
+                    data["nc"] = len(names)
+                    with open(yaml_path, "w") as f:
+                        yaml.dump(data, f, allow_unicode=True)
+            for frame_num in frames:
+                self.video_label._save_frame_labels_to_disk(frame_num)
+        except Exception as e:
+            print(f"Erro ao sincronizar labels do dataset: {e}")
+
+    # -------------------------------------------------------------------------
     # HELP E ABOUT
     # -------------------------------------------------------------------------
 
@@ -4442,6 +4608,8 @@ class VideoAnnotator(QMainWindow):
             f"T: {self.texts['toggle_detection']}",
             f"M: {self.texts['annotate_manual']}",
             f"A: {self.texts['segment_with_sam2']}",
+            f"{SAM3_SHORTCUT}: {self.texts['segment_with_sam3_text']}",
+            f"{self.texts['change_label_hint']}: {self.texts['change_label']}",
             f"E: {self.texts['enrich_taxonomy']}",
             f"Ctrl+O: {self.texts['load_video']}",
             f"Ctrl+M: {self.texts['load_model']}",
