@@ -15,10 +15,13 @@ class SAM3TextThread(QThread):
         self._mutex = QMutex()
         self._condition = QWaitCondition()
 
-    def set_request(self, frame, frame_num, prompt, class_name):
+    def set_request(self, frame, frame_num, prompt, class_name, bboxes=None):
+        """Texto (`prompt`) ou exemplos visuais (`bboxes`, xyxy em pixels do frame).
+        Se `bboxes` for dado, ele tem prioridade sobre o texto."""
         with QMutexLocker(self._mutex):
             self._pending_request = (
-                frame.copy(), int(frame_num), prompt, class_name
+                frame.copy(), int(frame_num), prompt, class_name,
+                [list(map(float, b)) for b in bboxes] if bboxes else None,
             )
             self._condition.wakeOne()
 
@@ -53,12 +56,15 @@ class SAM3TextThread(QThread):
                 if not self.running:
                     break
 
-                frame, frame_num, prompt, class_name = self._pending_request
+                frame, frame_num, prompt, class_name, bboxes = self._pending_request
                 self._pending_request = None
 
             try:
                 predictor.set_image(frame)
-                results = predictor(text=[prompt])
+                if bboxes:
+                    results = predictor(bboxes=bboxes)
+                else:
+                    results = predictor(text=[prompt])
                 if not results or results[0].masks is None:
                     self.results_ready.emit(
                         np.empty((0, *frame.shape[:2]), dtype=np.uint8),

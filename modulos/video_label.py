@@ -13,12 +13,26 @@ class VideoLabel(QLabel):
     mask_confirmed = pyqtSignal(dict)  # Máscara confirmada pelo clique
     sam_prompt_points_changed = pyqtSignal(object, int)
     label_change_requested = pyqtSignal(object)  # anotação cuja label deve ser trocada
+    exemplar_run_requested = pyqtSignal()   # Enter no modo exemplar
+    exemplar_cancel_requested = pyqtSignal()  # Esc no modo exemplar
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.drawing_enabled = False
+        self.obb_annotation_enabled = False
+        self.obb_drawing_stage = 0
+        self.obb_edge_start = QPointF()
+        self.obb_edge_end = QPointF()
+        self.obb_preview_point = QPointF()
+        # Modo "exemplos visuais" do SAM 3: caixas temporárias (não viram anotações)
+        self.exemplar_mode = False
+        self.exemplar_boxes_norm = []   # [(x1, y1, x2, y2)] normalizado 0..1
+        self.exemplar_frame = None      # frame em que as caixas foram desenhadas
+        self._exemplar_drawing = False
+        self._exemplar_start = QPointF()
+        self._exemplar_end = QPointF()
         self.hover_segmentation_enabled = False  # Modo hover-to-segment (SAM)
         self.current_class = None
         self.drawing_color = QColor(Qt.GlobalColor.green)
@@ -158,6 +172,57 @@ class VideoLabel(QLabel):
 
         return frame_x, frame_y
 
+    # ------------------------------------------------------------------
+    # MODO EXEMPLOS VISUAIS (SAM 3)
+    # ------------------------------------------------------------------
+
+    def set_exemplar_mode(self, enabled):
+        self.exemplar_mode = bool(enabled)
+        self.clear_exemplar_boxes()
+        if self.exemplar_mode:
+            self.setFocus()
+            self.setCursor(self.cursor_drawing)
+        else:
+            self.unsetCursor()
+        self.update()
+
+    def clear_exemplar_boxes(self):
+        self.exemplar_boxes_norm = []
+        self.exemplar_frame = None
+        self._exemplar_drawing = False
+
+    def _norm_in_video(self, pos, video_rect):
+        p = pos - video_rect.topLeft()
+        x = max(0.0, min(p.x() / video_rect.width(), 1.0))
+        y = max(0.0, min(p.y() / video_rect.height(), 1.0))
+        return QPointF(x, y)
+
+    def _draw_exemplar_boxes(self, painter, video_rect):
+        if not self.exemplar_mode or not video_rect:
+            return
+        w, h = video_rect.width(), video_rect.height()
+        if self.exemplar_frame in (None, self.current_frame_num):
+            painter.setPen(QPen(QColor(255, 200, 0), 3))
+            for i, (x1, y1, x2, y2) in enumerate(self.exemplar_boxes_norm, 1):
+                rect = QRect(video_rect.left() + int(x1 * w),
+                             video_rect.top() + int(y1 * h),
+                             int((x2 - x1) * w), int((y2 - y1) * h))
+                painter.setPen(QPen(QColor(255, 200, 0), 3))
+                painter.drawRect(rect)
+                tag = QRect(rect.left(), rect.top() - 20, 22, 20)
+                painter.fillRect(tag, QColor(255, 200, 0))
+                painter.setPen(QPen(QColor(0, 0, 0)))
+                painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, str(i))
+        if self._exemplar_drawing:
+            painter.setPen(QPen(QColor(255, 200, 0), 3, Qt.PenStyle.DashLine))
+            x1 = min(self._exemplar_start.x(), self._exemplar_end.x())
+            y1 = min(self._exemplar_start.y(), self._exemplar_end.y())
+            x2 = max(self._exemplar_start.x(), self._exemplar_end.x())
+            y2 = max(self._exemplar_start.y(), self._exemplar_end.y())
+            painter.drawRect(QRect(video_rect.left() + int(x1 * w),
+                                   video_rect.top() + int(y1 * h),
+                                   int((x2 - x1) * w), int((y2 - y1) * h)))
+
     def _annotation_at(self, pos):
         """Retorna a anotação (bbox ou máscara) sob `pos` (coords do widget).
         Em caso de sobreposição, escolhe a de menor área."""
@@ -251,6 +316,23 @@ class VideoLabel(QLabel):
                     self.remove_annotation(ann)
                     return
 
+        # Modo exemplos visuais (SAM 3): botão esquerdo desenha, direito remove
+        if self.exemplar_mode and video_rect and video_rect.contains(pos):
+            if event.button() == Qt.MouseButton.LeftButton:
+                self.setFocus()
+                self._exemplar_start = self._norm_in_video(pos, video_rect)
+                self._exemplar_end = self._exemplar_start
+                self._exemplar_drawing = True
+                self.update()
+            elif event.button() == Qt.MouseButton.RightButton:
+                p = self._norm_in_video(pos, video_rect)
+                for i, (x1, y1, x2, y2) in enumerate(self.exemplar_boxes_norm):
+                    if x1 <= p.x() <= x2 and y1 <= p.y() <= y2:
+                        del self.exemplar_boxes_norm[i]
+                        break
+                self.update()
+            return
+
         if not self.drawing_enabled and not self.hover_segmentation_enabled:
             return
 
@@ -284,8 +366,22 @@ class VideoLabel(QLabel):
             if self.drawing_enabled:
                 adjusted_pos = pos - video_rect.topLeft()
                 video_size = video_rect.size()
-                self.start_point = QPointF(adjusted_pos.x() / video_size.width(),
-                                        adjusted_pos.y() / video_size.height())
+                point = QPointF(adjusted_pos.x() / video_size.width(),
+                                adjusted_pos.y() / video_size.height())
+                if self.obb_annotation_enabled:
+                    if self.obb_drawing_stage == 0:
+                        self.obb_edge_start = point
+                        self.obb_edge_end = point
+                        self.obb_preview_point = point
+                        self.obb_drawing_stage = 1
+                        self.drawing = True
+                    elif self.obb_drawing_stage == 2:
+                        self.obb_preview_point = point
+                        self.obb_drawing_stage = 3
+                    self.update()
+                    return
+
+                self.start_point = point
                 self.end_point = self.start_point
                 self.drawing = True
                 self.update()
@@ -295,6 +391,23 @@ class VideoLabel(QLabel):
             self.delete_annotation_at(pos, video_rect)
 
     def keyPressEvent(self, event):
+        if self.obb_drawing_stage and event.key() == Qt.Key.Key_Escape:
+            self.obb_drawing_stage = 0
+            self.drawing = False
+            self.update()
+            event.accept()
+            return
+
+        if self.exemplar_mode:
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self.exemplar_run_requested.emit()
+                event.accept()
+                return
+            if event.key() == Qt.Key.Key_Escape:
+                self.exemplar_cancel_requested.emit()
+                event.accept()
+                return
+
         if self.hover_segmentation_enabled:
             if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                 if self.preview_active and self.preview_mask is not None:
@@ -458,6 +571,14 @@ class VideoLabel(QLabel):
         # SEMPRE rastrear posição do mouse para auto-hide de labels
         self.mouse_pos = pos
 
+        # Modo exemplos visuais (SAM 3)
+        if self.exemplar_mode:
+            self.setCursor(self.cursor_drawing)
+            if self._exemplar_drawing and video_rect:
+                self._exemplar_end = self._norm_in_video(pos, video_rect)
+            self.update()
+            return
+
         # 2. Modo Hover SAM
         if self.hover_segmentation_enabled:
             if (
@@ -498,7 +619,14 @@ class VideoLabel(QLabel):
                 video_size = video_rect.size()
                 x = max(0, min(current_pos.x() / video_size.width(), 1.0))
                 y = max(0, min(current_pos.y() / video_size.height(), 1.0))
-                self.end_point = QPointF(x, y)
+                point = QPointF(x, y)
+                if self.obb_annotation_enabled:
+                    if self.obb_drawing_stage == 1:
+                        self.obb_edge_end = point
+                    else:
+                        self.obb_preview_point = point
+                else:
+                    self.end_point = point
                 self.update()
             else:
                 # Não está desenhando, mas está em modo anotação
@@ -544,6 +672,23 @@ class VideoLabel(QLabel):
             pass
 
     def mouseReleaseEvent(self, event):
+        if self.exemplar_mode and self._exemplar_drawing:
+            video_rect = self.get_video_rect()
+            self._exemplar_drawing = False
+            if video_rect:
+                end = self._norm_in_video(event.position().toPoint(), video_rect)
+                x1 = min(self._exemplar_start.x(), end.x())
+                y1 = min(self._exemplar_start.y(), end.y())
+                x2 = max(self._exemplar_start.x(), end.x())
+                y2 = max(self._exemplar_start.y(), end.y())
+                if (x2 - x1) > 0.01 and (y2 - y1) > 0.01:
+                    if self.exemplar_frame not in (None, self.current_frame_num):
+                        self.exemplar_boxes_norm = []
+                    self.exemplar_frame = self.current_frame_num
+                    self.exemplar_boxes_norm.append((x1, y1, x2, y2))
+            self.update()
+            return
+
         main_window = self.window()
 
         if self.drawing and self.drawing_enabled and self.current_class:
@@ -556,6 +701,65 @@ class VideoLabel(QLabel):
 
             x = max(0, min(current_pos.x() / video_size.width(), 1.0))
             y = max(0, min(current_pos.y() / video_size.height(), 1.0))
+            if self.obb_annotation_enabled:
+                point = QPointF(x, y)
+                if self.obb_drawing_stage == 1:
+                    self.obb_edge_end = point
+                    dx = point.x() - self.obb_edge_start.x()
+                    dy = point.y() - self.obb_edge_start.y()
+                    if (dx * dx + dy * dy) >= 0.0001:
+                        self.obb_drawing_stage = 2
+                    self.update()
+                    return
+                if self.obb_drawing_stage == 3:
+                    self.obb_preview_point = point
+                    corners = self._obb_preview_corners(point)
+                    if corners and all(
+                        0 <= p.x() <= 1 and 0 <= p.y() <= 1 for p in corners
+                    ):
+                        original_width, original_height = self._get_original_dimensions()
+                        xs = [p.x() * original_width for p in corners]
+                        ys = [p.y() * original_height for p in corners]
+                        if max(xs) - min(xs) > 1 and max(ys) - min(ys) > 1:
+                            main_window = self.window()
+                            annotation = {
+                                "x1": int(min(xs)), "y1": int(min(ys)),
+                                "x2": int(max(xs)), "y2": int(max(ys)),
+                                "obb_points": [
+                                    (float(p.x() * original_width),
+                                     float(p.y() * original_height))
+                                    for p in corners
+                                ],
+                                "class": self.current_class,
+                                "label": self.current_class,
+                                "timestamp": main_window.get_video_timestamp(
+                                    main_window.current_frame_num),
+                                "confidence": 1.0,
+                                "color": self.drawing_color.name(),
+                                "frame_number": main_window.current_frame_num,
+                                "coordinates_type": "pixels",
+                                "frame_dimensions": f"{original_width}x{original_height}",
+                                "video_path": main_window.video_path or "Live",
+                                "frame_source": (
+                                    main_window.video_path or "Live",
+                                    main_window.current_frame_num),
+                                "bbox_id": str(uuid.uuid4())[:8],
+                                "type": "obb",
+                            }
+                            self.original_width = original_width
+                            self.original_height = original_height
+                            if main_window.current_frame_num not in self.frame_annotations:
+                                self.frame_annotations[main_window.current_frame_num] = []
+                            self.frame_annotations[main_window.current_frame_num].append(annotation)
+                            self.active_annotations.append(annotation)
+                            if hasattr(main_window, 'add_manual_annotation_to_history'):
+                                main_window.add_manual_annotation_to_history(annotation)
+
+                    self.obb_drawing_stage = 0
+                    self.drawing = False
+                    self.update()
+                    return
+
             self.end_point = QPointF(x, y)
             self.drawing = False
 
@@ -615,6 +819,33 @@ class VideoLabel(QLabel):
             if ann.get("type") != "segmentation"
         ].copy()
         self.update()
+
+    def _obb_preview_corners(self, point):
+        width, height = self._get_original_dimensions()
+        if not width or not height:
+            return []
+
+        start_x, start_y = self.obb_edge_start.x() * width, self.obb_edge_start.y() * height
+        end_x, end_y = self.obb_edge_end.x() * width, self.obb_edge_end.y() * height
+        point_x, point_y = point.x() * width, point.y() * height
+        dx = end_x - start_x
+        dy = end_y - start_y
+        length = (dx * dx + dy * dy) ** 0.5
+        if length == 0:
+            return []
+
+        perpendicular_x = -dy / length
+        perpendicular_y = dx / length
+        offset = ((point_x - start_x) * perpendicular_x
+                  + (point_y - start_y) * perpendicular_y)
+        shift_x = perpendicular_x * offset
+        shift_y = perpendicular_y * offset
+        return [
+            QPointF(start_x / width, start_y / height),
+            QPointF(end_x / width, end_y / height),
+            QPointF((end_x + shift_x) / width, (end_y + shift_y) / height),
+            QPointF((start_x + shift_x) / width, (start_y + shift_y) / height),
+        ]
 
     def remove_annotation_completely(self, bbox_id: str):
         self.active_annotations = [
@@ -799,13 +1030,22 @@ class VideoLabel(QLabel):
             x2 = int(ann["x2"] * scale_x)
             y2 = int(ann["y2"] * scale_y)
 
-            rect = QRect(
-                video_rect.left() + x1,
-                video_rect.top() + y1,
-                x2 - x1,
-                y2 - y1
-            )
-            painter.drawRect(rect)
+            if ann.get("obb_points"):
+                points = QPolygonF([
+                    QPointF(video_rect.left() + float(px) * scale_x,
+                            video_rect.top() + float(py) * scale_y)
+                    for px, py in ann["obb_points"]
+                ])
+                painter.drawPolygon(points)
+                rect = points.boundingRect().toAlignedRect()
+            else:
+                rect = QRect(
+                    video_rect.left() + x1,
+                    video_rect.top() + y1,
+                    x2 - x1,
+                    y2 - y1
+                )
+                painter.drawRect(rect)
 
             font = painter.font()
             font.setPixelSize(20)
@@ -855,19 +1095,40 @@ class VideoLabel(QLabel):
         if self.drawing and self.drawing_enabled:
             painter.setPen(QPen(self.drawing_color, 4, Qt.PenStyle.DashLine))
 
-            x1 = int(self.start_point.x() * video_rect.width())
-            y1 = int(self.start_point.y() * video_rect.height())
-            x2 = int(self.end_point.x() * video_rect.width())
-            y2 = int(self.end_point.y() * video_rect.height())
+            if self.obb_annotation_enabled:
+                preview_point = (
+                    self.obb_edge_end
+                    if self.obb_drawing_stage == 1
+                    else self.obb_preview_point
+                )
+                corners = self._obb_preview_corners(preview_point)
+                if corners:
+                    painter.drawPolygon(QPolygonF([
+                        QPointF(video_rect.left() + p.x() * video_rect.width(),
+                                video_rect.top() + p.y() * video_rect.height())
+                        for p in corners
+                    ]))
+                elif self.obb_drawing_stage == 1:
+                    point = QPointF(
+                        video_rect.left() + self.obb_edge_start.x() * video_rect.width(),
+                        video_rect.top() + self.obb_edge_start.y() * video_rect.height(),
+                    )
+                    painter.drawPoint(point)
+            else:
+                x1 = int(self.start_point.x() * video_rect.width())
+                y1 = int(self.start_point.y() * video_rect.height())
+                x2 = int(self.end_point.x() * video_rect.width())
+                y2 = int(self.end_point.y() * video_rect.height())
 
-            rect = QRect(
-                video_rect.left() + min(x1, x2),
-                video_rect.top() + min(y1, y2),
-                abs(x2 - x1),
-                abs(y2 - y1)
-            )
-            painter.drawRect(rect)
+                rect = QRect(
+                    video_rect.left() + min(x1, x2),
+                    video_rect.top() + min(y1, y2),
+                    abs(x2 - x1),
+                    abs(y2 - y1)
+                )
+                painter.drawRect(rect)
 
+        self._draw_exemplar_boxes(painter, video_rect)
         self._draw_sam_prompt_points(painter, video_rect)
         painter.end()
 
@@ -1141,10 +1402,24 @@ class VideoLabel(QLabel):
         label_path = labels_dir / f"{img_path.stem}.txt"
         
         lines_bbox = []
+        is_obb = getattr(main_window, "obb_mode", False)
         for ann in bbox_anns:
             cls_name = ann.get("class", "unknown")
             class_id = class_to_id.get(cls_name, hash(cls_name) % 1000)
-            
+
+            points = ann.get("obb_points")
+            if is_obb:
+                if not points:
+                    x1, y1, x2, y2 = ann["x1"], ann["y1"], ann["x2"], ann["y2"]
+                    points = [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
+                coords = " ".join(
+                    f"{min(1.0, max(0.0, float(value) / dimension)):.6f}"
+                    for point in points
+                    for value, dimension in ((point[0], ow), (point[1], oh))
+                )
+                lines_bbox.append(f"{class_id} {coords}")
+                continue
+
             x1, y1, x2, y2 = ann["x1"], ann["y1"], ann["x2"], ann["y2"]
             x_center = ((x1 + x2) / 2) / ow
             y_center = ((y1 + y2) / 2) / oh
@@ -1221,8 +1496,6 @@ class VideoLabel(QLabel):
             label_path.unlink()
         
         # Segmentation label (em labels-seg/train ou labels-seg/val, ou mesmo arquivo com formato diferente)
-        # YOLO segmentation usa o MESMO arquivo .txt mas com formato de polígono
-        # Então acumulamos tudo no mesmo arquivo!
         all_lines = lines_bbox + lines_seg
         if all_lines:
             with open(label_path, 'w') as f:

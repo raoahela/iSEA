@@ -18,10 +18,10 @@ class DetectionThread(QThread):
         self.condition = QWaitCondition()
         self.cuda_available = torch.cuda.is_available()
         
-        # Otimizações para YOLO26
-        self.half_precision = True  # FP16 nativo
+        # Shared inference settings for detection and OBB models.
+        self.half_precision = True
         self.batch_size = 4  # Processamento em lote
-        self.use_fp16 = True  # YOLO26 suporta FP16
+        self.use_fp16 = True
         self.max_detections = 100  # Limite para performance
         self.confidence_threshold = 0.55
         self.iou_threshold = 0.65
@@ -92,10 +92,10 @@ class DetectionThread(QThread):
                 continue
 
             try:
-                # Configuração otimizada para YOLO26
+                # Configure inference for the active YOLO task.
                 device = 'cuda' if self.cuda_available else 'cpu'
                 
-                # YOLO26 com batch inference
+                # Run batch inference.
                 with torch.no_grad():
                     results = model.track(
                         frames,  # Batch de frames
@@ -108,12 +108,12 @@ class DetectionThread(QThread):
                         half=self.half_precision,  # FP16 para velocidade
                         imgsz=640,  # Tamanho otimizado
                         max_det=self.max_detections,
-                        vid_stride=False,  # YOLO26 otimizado
+                        vid_stride=False,
                     )
                     
                     # Processa cada resultado
                     for i, result in enumerate(results):
-                        if result and len(result) > 0:
+                        if result is not None:
                             self.detection_finished.emit(
                                 result, 
                                 frames[i], 

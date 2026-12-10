@@ -63,7 +63,8 @@ class TrainThread(QThread):
 
     def run(self):
         try:
-            model = YOLO('yolo26n.pt')
+            model_path = self.train_config.get('model', 'yolo26n.pt')
+            model = YOLO(model_path)
             self._yolo_model = model
 
             def on_epoch_end(trainer):
@@ -89,7 +90,11 @@ class TrainThread(QThread):
                 'erasing': 0.4,
             }
 
-            final_config = {**aug_params, **self.train_config}
+            train_args = {
+                key: value for key, value in self.train_config.items()
+                if key != 'model'
+            }
+            final_config = {**aug_params, **train_args}
             model.train(**final_config)
 
             self._run_hierarchical_evaluation(model, final_config)

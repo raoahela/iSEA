@@ -1,6 +1,6 @@
 # iSEA: Intelligent Seafloor & Animal Image Annotator
 
-> **A PyQt6-based video annotation platform for marine biology research, combining YOLO object detection, SAM 2 interactive segmentation, and seafloor classification.**
+> **A PyQt6-based video annotation platform for marine biology research, combining YOLO11 oriented-box detection, SAM interactive segmentation, and seafloor classification.**
 
 ---
 
@@ -9,7 +9,7 @@
 iSEA is a video annotation platform specifically designed for marine biology research. It integrates state-of-the-art computer vision models to assist researchers in annotating underwater imagery efficiently.
 
 The tool supports:
-- **Automatic detection** using YOLO
+- **Automatic oriented-object detection** using YOLO11-OBB
 - **Interactive segmentation** using SAM 
 - **Manual bounding box annotation** with class selection
 - **Continuous seafloor classification** with keyboard shortcuts
@@ -24,7 +24,7 @@ The tool supports:
 ### **Core Functionality**
 | Feature | Description |
 |---------|-------------|
-| **YOLO Auto-Detection** | Automatic object detection with confidence filtering and object tracking |
+| **YOLO11-OBB Auto-Detection** | Oriented object detection with rotated-box display, confidence filtering, and object tracking |
 | **SAM Segmentation** | Click-based interactive segmentation with hover preview and mask confirmation |
 | **Manual Annotation** | Draw bounding boxes manually with class selection from taxon grid |
 | **Live Mode** | Direct camera feed support with recording |
@@ -129,9 +129,9 @@ Real-time classification during video playback:
 
 ### YOLO Detection Export
 **Training → Export YOLO Annotations**
-- Exports manual bounding boxes to `images/train`, `images/val`, `labels/train`, `labels/val`
+- Exports oriented boxes in YOLO OBB format (class plus four normalized corner points) to `images/train`, `images/val`, `labels/train`, `labels/val`
 - Automatically splits 80/20
-- Generates/updates `dataset.yaml`
+- Generates/updates `dataset.yaml` with `task: obb`
 - Preserves existing class IDs when appending to existing dataset
 
 ### YOLO Segmentation Export
@@ -142,7 +142,7 @@ Real-time classification during video playback:
 ### Training Custom Models
 **Training → Train YOLO Model**
 - Configure epochs, batch size, image size, learning rate, device (CPU/GPU)
-- Trains from exported dataset or existing dataset folder
+- Trains an OBB or normal detection model according to the exported/imported dataset task
 - Model saved to `models/<name>/weights/best.pt`
 
 **Training → Train Segmentation Model**

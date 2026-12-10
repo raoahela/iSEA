@@ -3,6 +3,8 @@ iSEA - Intelligent Seafloor & Animal Image Annotator
 """
 
 import os
+import tempfile
+from PyQt6.QtWidgets import QMenu
 import csv
 import yaml
 import shutil
@@ -25,9 +27,9 @@ from ultralytics import YOLO
 from PyQt6 import QtCore
 from PyQt6.QtGui import (
     QPixmap, QImage, QIcon, QPainter, QPen, QAction,
-    QKeySequence, QColor, QPalette, QDesktopServices, QCursor
+    QKeySequence, QColor, QPalette, QDesktopServices, QCursor, QPolygonF
 )
-from PyQt6.QtCore import Qt, QTimer, QRect, QSize, QUrl, QMutex, QMutexLocker
+from PyQt6.QtCore import Qt, QTimer, QRect, QSize, QUrl, QMutex, QMutexLocker, QPointF
 from PyQt6.QtWidgets import (
     QApplication, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
     QWidget, QFileDialog, QMainWindow, QToolBar, QStyle, QMessageBox,
@@ -45,6 +47,7 @@ from .detection_thread import DetectionThread
 from .training_wizard import TrainingWizard
 from .sam2_thread import SAM2Thread
 from .sam3_text_thread import SAM3TextThread
+from .sam3_video_thread import SAM3VideoThread
 from .taxonomy_enrichment import TaxonomyEnrichmentDialog
 from .utils import resource_path
 from .seafloor_classifier import (
@@ -141,6 +144,10 @@ CSV_EXTS = "CSV Files (*.csv);;All Files (*)"
 
 # Atalho do SAM 3 (segmentação por texto). "A" já é o SAM 2.
 SAM3_SHORTCUT = "Shift+A"
+SAM3_EXEMPLAR_SHORTCUT = "Ctrl+Shift+A"
+SAM3_VIDEO_SHORTCUT = "Ctrl+Alt+A"
+# Modo rápido: o tamanho de inferência reduzido é aplicado pelo Ultralytics.
+SAM3_VIDEO_BACKEND = "ultralytics"
 
 SEAFLOOR_SHORTCUTS = {
     "S": "Sedimento",
@@ -182,6 +189,7 @@ class VideoAnnotator(QMainWindow):
         # --- Modelo e detecção ---
         self.model = None
         self.model_path = None
+        self.obb_mode = True
         self.custom_classes = []
         self.continuous_detection = False
         self.annotations = []
@@ -212,7 +220,12 @@ class VideoAnnotator(QMainWindow):
         # --- SAM 2 ---
         self.sam2_thread = None
         self.sam3_text_thread = None
+        self.sam3_video_thread = None
+        self._sam3_video_buffer = {}
+        self._sam3_video_meta = None
+        self._sam3_video_dialog = None
         self.sam3_text_busy = False
+        self._sam3_request_kind = "text"
         self.sam2_masks = {}
         self.current_sam2_mask = None
         self.hover_segmentation_mode = False
@@ -345,6 +358,9 @@ class VideoAnnotator(QMainWindow):
         self.detections_dock.detection_removed.connect(self.on_detection_removed) 
         self.detections_dock.label_change_requested.connect(self.change_annotation_label)
         self.video_label.label_change_requested.connect(self.change_annotation_label)
+        self.video_label.exemplar_run_requested.connect(self.run_sam3_exemplars)
+        self.video_label.exemplar_cancel_requested.connect(
+            lambda: self._set_exemplar_mode(False))
 
         # Layout lateral de botões
         button_frame = QFrame()
@@ -404,7 +420,7 @@ class VideoAnnotator(QMainWindow):
             ("detect", "detect_frame", "icons/detect_icon.png", self.detect_objects),
             ("annotate", "annotate_manual", "icons/annotate_icon.png", self.enable_manual_annotation),
             ("sam", "segment_with_sam2", "icons/sam_icon.png", self.toggle_hover_segmentation),
-            ("sam3", "segment_with_sam3_text", "icons/sam3_icon.png", self.segment_with_text_prompt),
+            ("sam3", "segment_with_sam3_text", "icons/sam3_icon.png", self._on_sam3_button_clicked),
             ("save", "save_annotations", "icons/save_icon.png", self.save_annotations),
             ("save_frame", "save_frame", "icons/save_frame_icon.png", self.save_current_frame_with_annotations),
             ("merge", "merge_annotations", "icons/merge_geo_icon.png", self.merge_annotations),
@@ -422,7 +438,11 @@ class VideoAnnotator(QMainWindow):
             self._toolbar_buttons.append(btn)
 
         self.sam3_button.setToolTip(
-            f"{self.texts['segment_with_sam3_text']}")
+            f"{self.texts['segment_with_sam3_text']} ({SAM3_SHORTCUT})\n"
+            f"{self.texts['segment_with_sam3_exemplar']} ({SAM3_EXEMPLAR_SHORTCUT})")
+        # Se o ícone não for encontrado, cai para texto para o botão não ficar em branco
+        if not os.path.exists(resource_path("icons/sam3_icon.png")):
+            self.sam3_button.setText("SAM3")
         self.sam3_button.setMinimumHeight(self.sam_button.sizeHint().height())
 
     def _apply_info_panel_style(self, color_hex=None):
@@ -846,6 +866,20 @@ class VideoAnnotator(QMainWindow):
         self.sam3_text_action.triggered.connect(self.segment_with_text_prompt)
         annotation_menu.addAction(self.sam3_text_action)
 
+        self.sam3_exemplar_action = QAction(
+            self.texts["segment_with_sam3_exemplar"], self
+        )
+        self.sam3_exemplar_action.setShortcut(QKeySequence(SAM3_EXEMPLAR_SHORTCUT))
+        self.sam3_exemplar_action.triggered.connect(self.toggle_sam3_exemplar_mode)
+        annotation_menu.addAction(self.sam3_exemplar_action)
+
+        self.sam3_video_action = QAction(
+            self.texts["segment_video_with_sam3_text"], self
+        )
+        self.sam3_video_action.setShortcut(QKeySequence(SAM3_VIDEO_SHORTCUT))
+        self.sam3_video_action.triggered.connect(self.segment_video_with_text_prompt)
+        annotation_menu.addAction(self.sam3_video_action)
+
     def _create_training_menu(self, menubar):
         training_menu = menubar.addMenu(self.texts["train"])
         actions = [
@@ -959,6 +993,9 @@ class VideoAnnotator(QMainWindow):
                     self.model_path = os.path.basename(model_path)
                 else:
                     raise FileNotFoundError(self.texts["model_not_found"].format(model_path))
+
+            self.obb_mode = getattr(self.model, "task", None) == "obb"
+            self.video_label.obb_annotation_enabled = self.obb_mode
 
             if self.detection_thread:
                 self.detection_thread.set_model(self.model)
@@ -1416,14 +1453,21 @@ class VideoAnnotator(QMainWindow):
 
     def _build_detection_dict(self, box, frame, frame_num, detection_type="auto"):
         """Constrói o dicionário de detecção padronizado."""
-        x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+        obb_points = None
+        corners = getattr(box, "xyxyxyxy", None)
+        if corners is not None:
+            obb_points = np.asarray(corners[0].tolist(), dtype=float).reshape(4, 2)
+            x1, y1 = np.floor(obb_points.min(axis=0)).astype(int)
+            x2, y2 = np.ceil(obb_points.max(axis=0)).astype(int)
+        else:
+            x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
         cls_id = int(box.cls[0])
         conf = float(box.conf[0])
         label = self.model.names[cls_id]
-        track_id = int(box.id) if box.id is not None else None
+        track_id = int(box.id[0]) if box.id is not None else None
         system_info = self.get_system_timestamp()
 
-        return {
+        detection = {
             "x1": x1, "y1": y1, "x2": x2, "y2": y2,
             "label": label,
             "confidence": conf,
@@ -1443,6 +1487,17 @@ class VideoAnnotator(QMainWindow):
             "frame_dimensions": f"{frame.shape[1]}x{frame.shape[0]}",
             "frame_source": (self.video_path or "Live", frame_num)
         }
+        if obb_points is not None:
+            detection["obb_points"] = [tuple(point) for point in obb_points.tolist()]
+        return detection
+
+    @staticmethod
+    def _result_boxes(result):
+        """Return the detection container for either detect or OBB results."""
+        boxes = getattr(result, "obb", None)
+        if boxes is None:
+            boxes = getattr(result, "boxes", None)
+        return boxes if boxes is not None else []
 
     def detect_objects(self):
         """Executa detecção no frame atual (modo manual)."""
@@ -1481,9 +1536,15 @@ class VideoAnnotator(QMainWindow):
         with torch.no_grad():
             results = self.model.track(frame_copy, conf=0.5, iou=0.5, persist=True, verbose=False)
 
-        if len(results) > 0 and results[0].boxes:
-            plotted_frame = results[0].plot()
-            for box in results[0].boxes:
+        if len(results) > 0:
+            result = results[0]
+            boxes = self._result_boxes(result)
+        else:
+            return False
+
+        if len(boxes) > 0:
+            plotted_frame = result.plot()
+            for box in boxes:
                 detection = self._build_detection_dict(box, frame, self.current_frame_num)
                 detection["frame"] = self.capture_current_frame()
                 self.annotations.append(detection)
@@ -1497,11 +1558,14 @@ class VideoAnnotator(QMainWindow):
 
     def on_detection_finished(self, results, used_frame, frame_num):
         """Callback quando a thread de detecção assíncrona termina."""
-        if results is None or not results.boxes:
+        if results is None:
             return
 
         try:
-            for box in results.boxes:
+            boxes = self._result_boxes(results)
+            if not len(boxes):
+                return
+            for box in boxes:
                 detection = self._build_detection_dict(box, used_frame, frame_num)
                 self.annotations.append(detection)
                 self.detections_dock.add_detection(detection)
@@ -1571,11 +1635,15 @@ class VideoAnnotator(QMainWindow):
 
         if self.hover_segmentation_mode:
             self.toggle_hover_segmentation()
+        self._set_exemplar_mode(False)
 
         if not self.live_mode:
             self._pause_for_operation()
 
         self.video_label.drawing_enabled = not self.video_label.drawing_enabled
+        if not self.video_label.drawing_enabled:
+            self.video_label.obb_drawing_stage = 0
+            self.video_label.drawing = False
 
         if self.video_label.drawing_enabled:
             self.video_label.setCursor(self.video_label.cursor_drawing)
@@ -1589,7 +1657,10 @@ class VideoAnnotator(QMainWindow):
                     return
             self.annotate_button.setStyleSheet(ACTIVE_BTN_STYLE)
             self.set_status_message("manual_annotation_on")
-            self._show_annotation_instructions("bbox_annotation_help")
+            instruction_key = (
+                "obb_annotation_help" if self.obb_mode else "bbox_annotation_help"
+            )
+            self._show_annotation_instructions(instruction_key)
         else:
             self.annotate_button.setStyleSheet(self._get_button_style())
             self.set_status_message("manual_annotation_off")
@@ -1751,10 +1822,16 @@ class VideoAnnotator(QMainWindow):
                 iou=0.65,
             )
 
-        if results and len(results) > 0 and results[0].boxes:
-            frame = results[0].plot(img=frame)
+        if results and len(results) > 0:
+            result = results[0]
+            boxes = self._result_boxes(result)
+        else:
+            boxes = []
+
+        if len(boxes) > 0:
+            frame = result.plot(img=frame)
             self._last_plotted_result = frame.copy()   # guarda para reusar nos skips
-            for box in results[0].boxes:
+            for box in boxes:
                 detection = self._build_detection_dict(box, frame, self.current_frame_num)
                 self.annotations.append(detection)
                 self.detections_dock.add_detection(detection)
@@ -2052,7 +2129,7 @@ class VideoAnnotator(QMainWindow):
                 continue
 
             for det in detections:
-                if det.get("type") == "manual":
+                if det.get("type") in ("manual", "obb"):
                     self._draw_manual_box_on_frame(frame, det)
 
             frame_filename = f"{video_name}_frame_{frame_num:06d}.jpg"
@@ -2083,7 +2160,11 @@ class VideoAnnotator(QMainWindow):
         cls = det.get("class", "unknown")
         conf = det.get("confidence", 1.0)
         color = (0, 255, 0)
-        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+        if det.get("obb_points"):
+            points = np.asarray(det["obb_points"], dtype=np.int32).reshape(-1, 1, 2)
+            cv2.polylines(frame, [points], True, color, 2)
+        else:
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
         label = f"{cls} {conf:.2f}"
         (text_w, text_h), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
         cv2.rectangle(frame, (x1, y1 - text_h - 10), (x1 + text_w, y1), color, -1)
@@ -2106,6 +2187,7 @@ class VideoAnnotator(QMainWindow):
                 "Track_ID": ann.get("track_id", ""),
                 "x1": ann.get("x1", ""), "y1": ann.get("y1", ""),
                 "x2": ann.get("x2", ""), "y2": ann.get("y2", ""),
+                "OBB_Points": str(ann.get("obb_points", "")),
                 "Frame_Number": ann.get("frame_number", ""),
                 "Photo": ann.get("frame_path", "")
             })
@@ -2115,7 +2197,8 @@ class VideoAnnotator(QMainWindow):
         with open(output_path, 'w', newline='', encoding='utf-8') as csvfile:
             fieldnames = ["Video", "Timestamp", "System_Date", "System_Time",
                           "Taxon", "Confidence", "Type", "Track_ID",
-                          "x1", "y1", "x2", "y2", "Frame_Number", "Photo"]
+                          "x1", "y1", "x2", "y2", "OBB_Points",
+                          "Frame_Number", "Photo"]
             writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
             writer.writeheader()
             writer.writerows(export_data)
@@ -2243,7 +2326,8 @@ class VideoAnnotator(QMainWindow):
 
         manual_annotations = [
             ann for ann in self.all_detections
-            if ann.get("type") == "manual" and all(key in ann for key in ["x1", "y1", "x2", "y2", "class"])
+            if ann.get("type") in ("manual", "obb")
+            and all(key in ann for key in ["x1", "y1", "x2", "y2", "class"])
         ]
 
         # Agrupa anotações por frame
@@ -2410,10 +2494,31 @@ class VideoAnnotator(QMainWindow):
             return frame, img_name, split, labels_dir / split / label_name
 
     def _generate_yolo_labels(self, annotations, w, h, class_to_id):
-        """Gera linhas YOLO formatadas a partir de anotações."""
+        """Generate YOLO OBB or axis-aligned labels from annotations."""
         lines = set()
         for ann in annotations:
             try:
+                class_id = class_to_id[ann["class"]]
+                obb_points = ann.get("obb_points")
+                if self.obb_mode:
+                    if not obb_points:
+                        obb_points = [
+                            (ann["x1"], ann["y1"]),
+                            (ann["x2"], ann["y1"]),
+                            (ann["x2"], ann["y2"]),
+                            (ann["x1"], ann["y2"]),
+                        ]
+                    if len(obb_points) != 4:
+                        continue
+                    coords = []
+                    for px, py in obb_points:
+                        coords.extend((
+                            f"{min(1.0, max(0.0, float(px) / w)):.6f}",
+                            f"{min(1.0, max(0.0, float(py) / h)):.6f}",
+                        ))
+                    lines.add(f"{class_id} " + " ".join(coords))
+                    continue
+
                 x1 = max(0, ann["x1"])
                 y1 = max(0, ann["y1"])
                 x2 = min(w, ann["x2"])
@@ -2428,19 +2533,21 @@ class VideoAnnotator(QMainWindow):
                 y_center = max(0.0, min(1.0, y_center))
                 box_w = max(0.0, min(1.0, box_w))
                 box_h = max(0.0, min(1.0, box_h))
-                class_id = class_to_id[ann["class"]]
                 line = f"{class_id} {x_center:.6f} {y_center:.6f} {box_w:.6f} {box_h:.6f}"
                 lines.add(line)
             except Exception:
                 continue
         return lines
 
-    def _write_dataset_yaml(self, yaml_path, output_path, class_to_id):
+    def _write_dataset_yaml(self, yaml_path, output_path, class_to_id, task=None):
         """Escreve/atualiza o arquivo dataset.yaml."""
+        if task is None:
+            task = "obb" if self.obb_mode else "detect"
         config = {
             "path": str(output_path.absolute()).replace("\\", "/") + "/",
             "train": "images/train",
             "val": "images/val",
+            "task": task,
             "nc": len(class_to_id),
             "names": {cid: name for name, cid in class_to_id.items()}
         }
@@ -2498,6 +2605,20 @@ class VideoAnnotator(QMainWindow):
                 self.show_warning_message("warning", "no_images_found")
                 return
 
+            yaml_path = dataset_path / "dataset.yaml"
+            dataset_config = {}
+            if yaml_path.exists():
+                with open(yaml_path, 'r', encoding='utf-8') as f:
+                    dataset_config = yaml.safe_load(f) or {}
+
+            if dataset_config.get("task") in ("obb", "detect"):
+                self.obb_mode = dataset_config["task"] == "obb"
+            else:
+                inferred_obb_mode = self._infer_obb_dataset_mode(labels_dir)
+                if inferred_obb_mode is not None:
+                    self.obb_mode = inferred_obb_mode
+            self.video_label.obb_annotation_enabled = self.obb_mode
+
             image_files.sort(key=lambda x: x[0].name)
             classes, class_id_map = self._load_classes_from_yaml_or_labels(dataset_path, labels_dir)
 
@@ -2518,6 +2639,49 @@ class VideoAnnotator(QMainWindow):
 
         except Exception as e:
             self.show_error_message("error", "dataset_import_error", str(e))
+
+    @staticmethod
+    def _infer_obb_dataset_mode(labels_dir):
+        """Infer OBB from an unlabeled-task dataset's first usable label row."""
+        for split_dir in (labels_dir / "train", labels_dir / "val"):
+            if not split_dir.exists():
+                continue
+            for label_file in split_dir.glob("*.txt"):
+                with open(label_file, 'r', encoding='utf-8') as f:
+                    for line in f:
+                        parts = line.split()
+                        if len(parts) < 5:
+                            continue
+                        try:
+                            coords = np.asarray([float(value) for value in parts[1:]])
+                        except ValueError:
+                            continue
+                        if len(coords) != 8:
+                            return False
+
+                        points = coords.reshape(4, 2)
+                        image_dir = labels_dir.parent / "images" / split_dir.name
+                        image_path = next(
+                            (path for path in image_dir.glob(f"{label_file.stem}.*")),
+                            None,
+                        )
+                        if image_path is not None:
+                            image = cv2.imread(str(image_path))
+                            if image is not None:
+                                image_height, image_width = image.shape[:2]
+                                points *= (image_width, image_height)
+                        edges = np.roll(points, -1, axis=0) - points
+                        lengths = np.linalg.norm(edges, axis=1)
+                        if np.any(lengths == 0):
+                            return False
+                        is_rectangle = (
+                            abs(np.dot(edges[0], edges[1]))
+                            <= 0.05 * lengths[0] * lengths[1]
+                            and abs(lengths[0] - lengths[2]) <= 0.05 * max(lengths[0], lengths[2])
+                            and abs(lengths[1] - lengths[3]) <= 0.05 * max(lengths[1], lengths[3])
+                        )
+                        return bool(is_rectangle)
+        return None
 
     def _load_classes_from_yaml_or_labels(self, dataset_path, labels_dir):
         """Carrega classes do dataset.yaml ou infere dos arquivos de label.
@@ -2622,7 +2786,34 @@ class VideoAnnotator(QMainWindow):
                             continue
                         class_name = class_id_map.get(class_id, f"class_{class_id}")
 
-                        if len(coords) >= 6 and len(coords) % 2 == 0:
+                        if self.obb_mode and len(coords) == 8:
+                            obb_points = [
+                                (coords[i] * w, coords[i + 1] * h)
+                                for i in range(0, 8, 2)
+                            ]
+                            xs = [point[0] for point in obb_points]
+                            ys = [point[1] for point in obb_points]
+                            x1 = max(0, int(min(xs)))
+                            y1 = max(0, int(min(ys)))
+                            x2 = min(w - 1, int(max(xs)))
+                            y2 = min(h - 1, int(max(ys)))
+                            if x2 <= x1 or y2 <= y1:
+                                continue
+                            annotation = {
+                                "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+                                "obb_points": obb_points,
+                                "label": class_name, "class": class_name,
+                                "confidence": 1.0, "type": "obb",
+                                "frame_number": dataset_idx,
+                                "video_path": str(img_path), "timestamp": "00:00:00",
+                                "frame_source": (str(img_path), dataset_idx),
+                                "frame_dimensions": f"{w}x{h}",
+                                "bbox_id": str(uuid.uuid4())[:8]
+                            }
+                            frame_annotations.append(annotation)
+                            self.all_detections.append(annotation)
+
+                        elif len(coords) >= 6 and len(coords) % 2 == 0:
                             # ── SEGMENTAÇÃO (YOLO-seg) ──
                             # YOLO-seg: x1 y1 x2 y2 ...  (x=horizontal, y=vertical)
                             pts_px = [(coords[i] * w, coords[i + 1] * h)
@@ -2734,7 +2925,7 @@ class VideoAnnotator(QMainWindow):
 
         # 7) resumo
         n_seg = sum(1 for a in self.all_detections if a.get("type") == "segmentation")
-        n_box = sum(1 for a in self.all_detections if a.get("type") == "manual")
+        n_box = sum(1 for a in self.all_detections if a.get("type") in ("manual", "obb"))
         self.set_status_message("dataset_imported", total_images, valid_annotations)
         self.show_info_message(
             "dataset_ready", "dataset_import_success",
@@ -2753,14 +2944,15 @@ class VideoAnnotator(QMainWindow):
             self.all_detections = []
 
         for ann in self.video_label.active_annotations:
-            if ann.get("type") == "manual" and ann not in self.all_detections:
+            if ann.get("type") in ("manual", "obb") and ann not in self.all_detections:
                 ann.setdefault("frame_number", self.current_frame_num)
                 ann.setdefault("video_path", self.video_path or "Live")
                 self.all_detections.append(ann)
 
         manual_annotations = [
             ann for ann in self.all_detections
-            if ann.get("type") == "manual" and all(key in ann for key in ["x1", "y1", "x2", "y2", "class"])
+            if ann.get("type") in ("manual", "obb")
+            and all(key in ann for key in ["x1", "y1", "x2", "y2", "class"])
         ]
 
         if not manual_annotations and has_dataset:
@@ -2802,6 +2994,14 @@ class VideoAnnotator(QMainWindow):
     def _run_training(self, dataset_dir, manual_annotations=None):
         """Executa o treinamento YOLO com configuração de diálogo."""
         try:
+            dataset_yaml = Path(dataset_dir) / "dataset.yaml"
+            if dataset_yaml.exists():
+                with open(dataset_yaml, 'r', encoding='utf-8') as f:
+                    dataset_config = yaml.safe_load(f) or {}
+                if dataset_config.get("task") in ("obb", "detect"):
+                    self.obb_mode = dataset_config["task"] == "obb"
+                    self.video_label.obb_annotation_enabled = self.obb_mode
+
             models_dir = os.path.join(os.getcwd(), "modelos")
             os.makedirs(models_dir, exist_ok=True)
 
@@ -2881,6 +3081,7 @@ class VideoAnnotator(QMainWindow):
             "path": os.path.abspath(dataset_dir).replace("\\", "/") + "/",
             "train": "images/train",
             "val": "images/val",
+            "task": "obb" if self.obb_mode else "detect",
             "names": {cid: name for name, cid in class_to_id.items()},
             "nc": len(class_to_id)
         }
@@ -2899,6 +3100,7 @@ class VideoAnnotator(QMainWindow):
     def _show_training_dialog(self, dataset_dir, safe_name, models_dir):
         """Exibe diálogo de configuração avançada do treinamento."""
         train_config = {
+            "model": "yolo11n-obb.pt" if self.obb_mode else "yolo26n.pt",
             "data": os.path.join(dataset_dir, "dataset.yaml"),
             "epochs": 100, "imgsz": 640, "batch": 8,
             "project": models_dir, "name": safe_name,
@@ -3056,6 +3258,7 @@ class VideoAnnotator(QMainWindow):
         self.hover_segmentation_mode = not self.hover_segmentation_mode
 
         if self.hover_segmentation_mode:
+            self._set_exemplar_mode(False)
             if self.video_label.drawing_enabled:
                 self.enable_manual_annotation()
             self.video_label.hover_segmentation_enabled = True
@@ -3192,18 +3395,8 @@ class VideoAnnotator(QMainWindow):
         if self.sam3_text_busy:
             return
 
-        model_dir = Path(resource_path("modelos"))
-        model_path = model_dir / "sam3.1_multiplex.pt"
-        if not model_path.exists():
-            sam3_path = model_dir / "sam3.pt"
-            if sam3_path.exists():
-                model_path = sam3_path
-        if not model_path.exists():
-            QMessageBox.warning(
-                self,
-                self.texts["sam3_text_title"],
-                self.texts["sam3_weights_missing"].format(model_path),
-            )
+        model_path = self._resolve_sam3_model_path()
+        if model_path is None:
             return
 
         if not self._has_media_loaded():
@@ -3241,6 +3434,7 @@ class VideoAnnotator(QMainWindow):
             self.toggle_hover_segmentation()
         if self.video_label.drawing_enabled:
             self.enable_manual_annotation()
+        self._set_exemplar_mode(False)
         if not self.live_mode:
             self._pause_for_operation()
 
@@ -3248,16 +3442,9 @@ class VideoAnnotator(QMainWindow):
             self.dataset_index if self.dataset_mode else self.current_frame_num
         )
         class_name = self.video_label.current_class or prompt
-        if self.sam3_text_thread is None or not self.sam3_text_thread.isRunning():
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            self.sam3_text_thread = SAM3TextThread(
-                model_path, device, self
-            )
-            self.sam3_text_thread.results_ready.connect(
-                self.on_sam3_text_results
-            )
-            self.sam3_text_thread.error.connect(self.on_sam3_text_error)
+        self._ensure_sam3_thread(model_path)
 
+        self._sam3_request_kind = "text"
         self.sam3_text_busy = True
         self._set_sam3_enabled(False)
         self.set_status_message("sam3_text_processing", prompt)
@@ -3267,13 +3454,434 @@ class VideoAnnotator(QMainWindow):
         if not self.sam3_text_thread.isRunning():
             self.sam3_text_thread.start()
 
+    # ---- SAM 3 propagação no vídeo (SAM3VideoSemanticPredictor, exige sam3.pt) ----
+
+    def _can_propagate_sam3(self):
+        return bool(
+            not self.dataset_mode and not self.live_mode
+            and self.cap is not None and self.cap.isOpened()
+            and self.video_path and self.total_frames > 1
+        )
+
+    def _ask_exemplar_scope(self):
+        box = QMessageBox(self)
+        box.setWindowTitle(self.texts["sam3_video_title"])
+        box.setText(self.texts["sam3_video_choice"])
+        this_btn = box.addButton(
+            self.texts["sam3_video_this_frame"], QMessageBox.ButtonRole.AcceptRole)
+        video_btn = box.addButton(
+            self.texts["sam3_video_propagate"], QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is this_btn:
+            return "frame"
+        if clicked is video_btn:
+            return "video"
+        return "cancel"
+
+    def _resolve_sam3_video_model_path(self):
+        model_path = Path(resource_path("modelos")) / "sam3.pt"
+        if not model_path.exists():
+            QMessageBox.warning(
+                self,
+                self.texts["sam3_video_title"],
+                self.texts["sam3_video_weights_missing"].format(model_path),
+            )
+            return None
+        return model_path
+
+    def segment_video_with_text_prompt(self):
+        """Texto -> SAM 3 acha e acompanha o conceito a partir do frame atual."""
+        if self.sam3_text_busy:
+            return
+        if not self._can_propagate_sam3():
+            QMessageBox.warning(
+                self, self.texts["sam3_video_title"],
+                self.texts["sam3_video_unavailable"])
+            return
+
+        self._set_exemplar_mode(False)
+        if self.video_label.drawing_enabled:
+            self.enable_manual_annotation()
+        if self.hover_segmentation_mode:
+            self.toggle_hover_segmentation()
+        self._pause_for_operation()
+
+        prompt, accepted = QInputDialog.getText(
+            self, self.texts["sam3_video_title"], self.texts["sam3_text_input"],
+            text=self.video_label.current_class or "",
+        )
+        prompt = prompt.strip()
+        if not accepted or not prompt:
+            return
+        class_name = self.video_label.current_class or prompt
+        self._start_sam3_video(text=prompt, boxes_px=None,
+                               class_name=class_name, prompt_label=prompt)
+
+    def _run_sam3_video_exemplars(self):
+        vl = self.video_label
+        frame = self._get_frame_for_sam()
+        if frame is None:
+            QMessageBox.warning(
+                self, self.texts["sam3_text_title"],
+                self.texts["sam3_text_frame_unavailable"])
+            return
+        class_name = vl.current_class
+        if not class_name:
+            names = self._available_class_names()
+            class_name, ok = QInputDialog.getItem(
+                self, self.texts["sam3_video_title"],
+                self.texts["sam3_exemplar_class_prompt"], names, 0, True)
+            class_name = class_name.strip()
+            if not ok or not class_name:
+                return
+        height, width = frame.shape[:2]
+        boxes = [[x1 * width, y1 * height, x2 * width, y2 * height]
+                 for (x1, y1, x2, y2) in vl.exemplar_boxes_norm]
+        started = self._start_sam3_video(
+            text=None, boxes_px=boxes, class_name=class_name,
+            prompt_label="exemplar", frame=frame)
+        if started:
+            self._set_exemplar_mode(False)
+
+    def _prepare_sam3_clip(self, first_frame, n_frames):
+        """Grava first_frame + os frames seguintes do player num mp4 temporário.
+
+        Lê sequencialmente do próprio `self.cap` (já posicionado logo após o frame
+        exibido) em vez de reabrir o vídeo e saltar: formatos como WMV/ASF (VC-1)
+        falham ao saltar para frames fora de keyframes. A posição do player é
+        restaurada ao final, como o resto do app faz.
+        """
+        height, width = first_frame.shape[:2]
+        fps = self.cap.get(cv2.CAP_PROP_FPS) or 25.0
+        saved_pos = self.cap.get(cv2.CAP_PROP_POS_FRAMES)
+
+        fd, clip_path = tempfile.mkstemp(suffix=".mp4", prefix="isea_sam3_")
+        os.close(fd)
+        writer = cv2.VideoWriter(
+            clip_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+        if not writer.isOpened():
+            os.remove(clip_path)
+            return None, 0
+
+        written = 0
+        try:
+            writer.write(first_frame)
+            written = 1
+            while written < n_frames:
+                ok, frame = self.cap.read()
+                if not ok:
+                    break
+                if frame.shape[:2] != (height, width):
+                    frame = cv2.resize(frame, (width, height))
+                writer.write(frame)
+                written += 1
+        finally:
+            writer.release()
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, saved_pos)
+        return clip_path, written
+
+    def _start_sam3_video(self, text, boxes_px, class_name, prompt_label, frame=None):
+        model_path = self._resolve_sam3_video_model_path()
+        if model_path is None:
+            return False
+        if frame is None:
+            frame = self._get_frame_for_sam()
+        if frame is None:
+            QMessageBox.warning(
+                self, self.texts["sam3_text_title"],
+                self.texts["sam3_text_frame_unavailable"])
+            return False
+
+        remaining = max(2, self.total_frames - self.current_frame_num)
+        height, width = frame.shape[:2]
+        mask_mb = round(width * height / 1048576, 1)
+        n_frames, ok = QInputDialog.getInt(
+            self, self.texts["sam3_video_title"],
+            self.texts["sam3_video_frames"].format(remaining, mask_mb),
+            min(100, remaining), 2, remaining)
+        if not ok:
+            return False
+
+        self.setCursor(Qt.CursorShape.WaitCursor)
+        QApplication.processEvents()
+        try:
+            clip_path, written = self._prepare_sam3_clip(frame, n_frames)
+        finally:
+            self.unsetCursor()
+        if clip_path is None or written < 2:
+            if clip_path and os.path.exists(clip_path):
+                os.remove(clip_path)
+            QMessageBox.warning(
+                self, self.texts["sam3_video_title"],
+                self.texts["sam3_video_clip_failed"].format(written))
+            return False
+
+        start_pos = int(self.cap.get(cv2.CAP_PROP_POS_FRAMES))
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+        self._sam3_video_buffer = {}
+        self._sam3_video_meta = {
+            "prompt": prompt_label, "class": class_name, "frame": frame,
+        }
+        self.sam3_text_busy = True
+        self._set_sam3_enabled(False)
+
+        thread = SAM3VideoThread(
+            model_path, device, self.video_path, frame, start_pos, n_frames,
+            self.current_frame_num, text=text, bboxes=boxes_px,
+            backend=SAM3_VIDEO_BACKEND, clip_path=clip_path, parent=self)
+        thread.frame_result.connect(self._on_sam3_video_frame)
+        thread.progress.connect(self._on_sam3_video_progress)
+        thread.finished_ok.connect(self._on_sam3_video_finished)
+        thread.error.connect(self._on_sam3_video_error)
+        thread.info.connect(self.status_label.setText)
+        self.sam3_video_thread = thread
+
+        dialog = QProgressDialog(
+            self.texts["sam3_video_progress"].format(prompt_label),
+            self.texts["cancel"], 0, 0, self)
+        dialog.setWindowTitle(self.texts["sam3_video_title"])
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoReset(False)
+        dialog.setAutoClose(False)
+        dialog.canceled.connect(thread.cancel)
+        dialog.show()
+        self._sam3_video_dialog = dialog
+
+        thread.start()
+        return True
+
+    def _on_sam3_video_frame(self, masks, scores, ids, frame_num, index):
+        meta = self._sam3_video_meta
+        if not meta:
+            return
+        annotations = self._build_sam3_text_annotations(
+            masks, scores, meta["frame"], frame_num, meta["prompt"], meta["class"],
+            video_frame_num=frame_num, track_ids=ids)
+        for annotation in annotations:
+            annotation["source"] = "sam3_video"
+        if annotations:
+            self._sam3_video_buffer.setdefault(frame_num, []).extend(annotations)
+
+    def _on_sam3_video_progress(self, done, total):
+        dialog = self._sam3_video_dialog
+        if dialog is not None:
+            if dialog.maximum() != total:
+                dialog.setMaximum(total)
+            dialog.setValue(done)
+
+    def _close_sam3_video_dialog(self):
+        dialog, self._sam3_video_dialog = self._sam3_video_dialog, None
+        if dialog is not None:
+            try:
+                dialog.canceled.disconnect()
+            except TypeError:
+                pass
+            dialog.close()
+            dialog.deleteLater()
+
+    def _on_sam3_video_error(self, message):
+        self._close_sam3_video_dialog()
+        self.sam3_text_busy = False
+        self._set_sam3_enabled(True)
+        self._sam3_video_buffer = {}
+        self._sam3_video_meta = None
+        QMessageBox.warning(self, self.texts["sam3_video_title"], message)
+
+    def _on_sam3_video_finished(self, processed):
+        self._close_sam3_video_dialog()
+        self.sam3_text_busy = False
+        self._set_sam3_enabled(True)
+        meta, buffer = self._sam3_video_meta or {}, self._sam3_video_buffer
+        self._sam3_video_meta, self._sam3_video_buffer = None, {}
+        if self.sam3_video_thread is not None:
+            self.sam3_video_thread.wait()
+            self.sam3_video_thread = None
+
+        prompt = meta.get("prompt", "")
+        total_masks = sum(len(v) for v in buffer.values())
+        if total_masks == 0:
+            self.set_status_message("sam3_video_no_results", prompt)
+            return
+
+        reply = QMessageBox.question(
+            self, self.texts["sam3_video_title"],
+            self.texts["sam3_video_confirm"].format(total_masks, len(buffer), prompt),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes)
+        if reply != QMessageBox.StandardButton.Yes:
+            self.set_status_message("sam3_text_cancelled")
+            return
+
+        for frame_num in sorted(buffer):
+            annotations = buffer[frame_num]
+            self.video_label.confirmed_masks.setdefault(frame_num, []).extend(annotations)
+            for annotation in annotations:
+                self.on_mask_confirmed(annotation)
+                self.add_manual_annotation_to_history(annotation)
+        self.video_label.update()
+        self.set_status_message(
+            "sam3_video_completed", total_masks, len(buffer), prompt)
+
+    def _resolve_sam3_model_path(self):
+        """Localiza os pesos do SAM 3; mostra aviso e devolve None se não existirem."""
+        model_dir = Path(resource_path("modelos"))
+        model_path = model_dir / "sam3.1_multiplex.pt"
+        if not model_path.exists():
+            sam3_path = model_dir / "sam3.pt"
+            if sam3_path.exists():
+                model_path = sam3_path
+        if not model_path.exists():
+            QMessageBox.warning(
+                self,
+                self.texts["sam3_text_title"],
+                self.texts["sam3_weights_missing"].format(model_path),
+            )
+            return None
+        return model_path
+
+    def _ensure_sam3_thread(self, model_path):
+        if self.sam3_text_thread is None or not self.sam3_text_thread.isRunning():
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            self.sam3_text_thread = SAM3TextThread(model_path, device, self)
+            self.sam3_text_thread.results_ready.connect(
+                self.on_sam3_text_results
+            )
+            self.sam3_text_thread.error.connect(self.on_sam3_text_error)
+
+    def _on_sam3_button_clicked(self):
+        """Botão único do SAM 3: em modo exemplar executa/sai; senão abre o menu
+        com as duas opções (texto ou exemplo)."""
+        if self.sam3_text_busy:
+            return
+        if self.video_label.exemplar_mode:
+            self.toggle_sam3_exemplar_mode()
+            return
+        menu = QMenu(self)
+        menu.addAction(self.sam3_text_action)
+        menu.addAction(self.sam3_exemplar_action)
+        menu.addAction(self.sam3_video_action)
+        menu.exec(self.sam3_button.mapToGlobal(self.sam3_button.rect().bottomLeft()))
+
     def _set_sam3_enabled(self, enabled):
-        """Mantém o item de menu (e atalho) e o botão do SAM 3 sincronizados."""
+        """Mantém menus (e atalhos) e botões do SAM 3 sincronizados."""
         self.sam3_text_action.setEnabled(enabled)
         self.sam3_button.setEnabled(enabled)
+        self.sam3_exemplar_action.setEnabled(enabled)
+        self.sam3_video_action.setEnabled(enabled)
+
+    # ---- SAM 3 por exemplos visuais (caixas desenhadas no próprio frame) ----
+
+    def _set_exemplar_mode(self, enabled):
+        vl = self.video_label
+        if vl.exemplar_mode == enabled:
+            return
+        vl.set_exemplar_mode(enabled)
+        if enabled:
+            self.sam3_button.setStyleSheet(ACTIVE_BTN_STYLE)
+            self.set_status_message("sam3_exemplar_on")
+        else:
+            self.sam3_button.setStyleSheet(self._get_button_style())
+            self.set_status_message("sam3_exemplar_off")
+
+    def toggle_sam3_exemplar_mode(self):
+        """1º acionamento: entra no modo (desenhar exemplos).
+        Com caixas desenhadas: executa o SAM 3. Sem caixas: sai do modo."""
+        if self.sam3_text_busy:
+            return
+        vl = self.video_label
+        if not vl.exemplar_mode:
+            if not self._has_media_loaded():
+                QMessageBox.warning(
+                    self,
+                    self.texts["warning"],
+                    self.texts.get("no_media_loaded", "Load an image or video first."),
+                )
+                return
+            if self.hover_segmentation_mode:
+                self.toggle_hover_segmentation()
+            if vl.drawing_enabled:
+                self.enable_manual_annotation()
+            if not self.live_mode:
+                self._pause_for_operation()
+            self._set_exemplar_mode(True)
+            return
+        if vl.exemplar_boxes_norm:
+            self.run_sam3_exemplars()
+        else:
+            self._set_exemplar_mode(False)
+
+    def run_sam3_exemplars(self):
+        vl = self.video_label
+        if self.sam3_text_busy or not vl.exemplar_mode or not vl.exemplar_boxes_norm:
+            return
+
+        if vl.exemplar_frame != vl.current_frame_num:
+            vl.clear_exemplar_boxes()
+            vl.update()
+            self.set_status_message("sam3_exemplar_wrong_frame")
+            return
+
+        if self._can_propagate_sam3():
+            scope = self._ask_exemplar_scope()
+            if scope == "cancel":
+                return
+            if scope == "video":
+                self._run_sam3_video_exemplars()
+                return
+
+        model_path = self._resolve_sam3_model_path()
+        if model_path is None:
+            return
+
+        frame = self._get_frame_for_sam()
+        if frame is None:
+            QMessageBox.warning(
+                self,
+                self.texts["sam3_text_title"],
+                self.texts["sam3_text_frame_unavailable"],
+            )
+            return
+
+        class_name = vl.current_class
+        if not class_name:
+            names = self._available_class_names()
+            class_name, ok = QInputDialog.getItem(
+                self,
+                self.texts["sam3_text_title"],
+                self.texts["sam3_exemplar_class_prompt"],
+                names, 0, True,
+            )
+            class_name = class_name.strip()
+            if not ok or not class_name:
+                return
+
+        height, width = frame.shape[:2]
+        boxes = [
+            [x1 * width, y1 * height, x2 * width, y2 * height]
+            for (x1, y1, x2, y2) in vl.exemplar_boxes_norm
+        ]
+        frame_num = (
+            self.dataset_index if self.dataset_mode else self.current_frame_num
+        )
+
+        self._ensure_sam3_thread(model_path)
+        self._sam3_request_kind = "exemplar"
+        self.sam3_text_busy = True
+        self._set_sam3_enabled(False)
+        self.set_status_message("sam3_exemplar_processing", len(boxes))
+        self.sam3_text_thread.set_request(
+            frame, frame_num, class_name, class_name, bboxes=boxes
+        )
+        if not self.sam3_text_thread.isRunning():
+            self.sam3_text_thread.start()
 
     def on_sam3_text_error(self, error):
         self.sam3_text_busy = False
+        self._sam3_request_kind = "text"
         self._set_sam3_enabled(True)
         self.set_status_message("sam3_text_error", error)
 
@@ -3282,6 +3890,10 @@ class VideoAnnotator(QMainWindow):
     ):
         self.sam3_text_busy = False
         self._set_sam3_enabled(True)
+        is_exemplar = getattr(self, "_sam3_request_kind", "text") == "exemplar"
+        self._sam3_request_kind = "text"
+        if is_exemplar:
+            self._set_exemplar_mode(False)
 
         current_frame = (
             self.dataset_index if self.dataset_mode else self.current_frame_num
@@ -3292,6 +3904,10 @@ class VideoAnnotator(QMainWindow):
         annotations = self._build_sam3_text_annotations(
             masks, scores, frame, frame_num, prompt, class_name
         )
+        if is_exemplar:
+            for annotation in annotations:
+                annotation["source"] = "sam3_exemplar"
+                annotation["prompt"] = "exemplar"
         if not annotations:
             self.set_status_message("sam3_text_no_results", prompt)
             return
@@ -3319,10 +3935,14 @@ class VideoAnnotator(QMainWindow):
         )
 
     def _build_sam3_text_annotations(
-        self, masks, scores, frame, frame_num, prompt, class_name
+        self, masks, scores, frame, frame_num, prompt, class_name,
+        video_frame_num=None, track_ids=None,
     ):
         frame_height, frame_width = frame.shape[:2]
-        frame_source = (self.video_path or "Live", self.current_frame_num)
+        source_frame = (
+            self.current_frame_num if video_frame_num is None else video_frame_num
+        )
+        frame_source = (self.video_path or "Live", source_frame)
         video_path = self.video_path or "Live"
         image_name = None
 
@@ -3366,7 +3986,7 @@ class VideoAnnotator(QMainWindow):
                 "class": class_name,
                 "confidence": confidence,
                 "frame_number": frame_num,
-                "timestamp": self.get_video_timestamp(self.current_frame_num),
+                "timestamp": self.get_video_timestamp(source_frame),
                 "video_path": video_path,
                 "frame_source": frame_source,
                 "frame_dimensions": f"{frame_width}x{frame_height}",
@@ -3381,6 +4001,8 @@ class VideoAnnotator(QMainWindow):
                 "y2": int(ys.max()),
                 "label": class_name,
             }
+            if track_ids is not None and index < len(track_ids):
+                annotation["track_id"] = int(track_ids[index])
             if image_name is not None:
                 annotation["image_name"] = image_name
             annotations.append(annotation)
@@ -3900,6 +4522,7 @@ class VideoAnnotator(QMainWindow):
                 "Track_ID": ann.get("track_id", ""),
                 "x1": ann.get("x1", ""), "y1": ann.get("y1", ""),
                 "x2": ann.get("x2", ""), "y2": ann.get("y2", ""),
+                "OBB_Points": str(ann.get("obb_points", "")),
                 "Frame_Number": fn,
                 "Seafloor": seafloor_by_frame.get(fn, ""),
                 "Photo": ann.get("frame_path", "")
@@ -3909,7 +4532,8 @@ class VideoAnnotator(QMainWindow):
             w = csv.DictWriter(f, fieldnames=[
                 "Video", "Timestamp", "System_Date", "System_Time",
                 "Taxon", "Confidence", "Type", "Track_ID",
-                "x1", "y1", "x2", "y2", "Frame_Number", "Seafloor", "Photo"
+                "x1", "y1", "x2", "y2", "OBB_Points",
+                "Frame_Number", "Seafloor", "Photo"
             ])
             w.writeheader()
             w.writerows(export_data)
@@ -3951,7 +4575,13 @@ class VideoAnnotator(QMainWindow):
 
         color = QColor(ann.get("color", self.drawing_color.name()))
         painter.setPen(QPen(color, 4))
-        painter.drawRect(QRect(x1, y1, x2 - x1, y2 - y1))
+        if ann.get("obb_points"):
+            painter.drawPolygon(QPolygonF([
+                QPointF(float(px) * scale_x, float(py) * scale_y)
+                for px, py in ann["obb_points"]
+            ]))
+        else:
+            painter.drawRect(QRect(x1, y1, x2 - x1, y2 - y1))
 
         if "class" in ann:
             font = painter.font()
@@ -4025,7 +4655,10 @@ class VideoAnnotator(QMainWindow):
                 is_dataset_mode, train_frames, val_frames, index_offset
             )
 
-            self._write_dataset_yaml(Path(output_dir) / "dataset.yaml", Path(output_dir), class_to_id)
+            self._write_dataset_yaml(
+                Path(output_dir) / "dataset.yaml", Path(output_dir), class_to_id,
+                task="segment",
+            )
             self._show_segmentation_export_summary(images_dir, labels_dir, exported_count, class_to_id)
             return exported_count
 
@@ -4494,11 +5127,13 @@ class VideoAnnotator(QMainWindow):
 
         # Detecções YOLO com tracking: oferece trocar o track inteiro
         track_id = annotation.get("track_id")
-        if annotation.get("type") == "auto" and track_id is not None:
+        if (annotation.get("type") == "auto"
+                or annotation.get("source") == "sam3_video") and track_id is not None:
             same_track = [
                 d for d in self.detections_dock.all_detections
                 if d is not annotation
-                and d.get("type") == "auto"
+                and d.get("type") == annotation.get("type")
+                and d.get("source") == annotation.get("source")
                 and d.get("track_id") == track_id
                 and d.get("class") == old
             ]
@@ -4609,6 +5244,8 @@ class VideoAnnotator(QMainWindow):
             f"M: {self.texts['annotate_manual']}",
             f"A: {self.texts['segment_with_sam2']}",
             f"{SAM3_SHORTCUT}: {self.texts['segment_with_sam3_text']}",
+            f"{SAM3_EXEMPLAR_SHORTCUT}: {self.texts['segment_with_sam3_exemplar']}",
+            f"{SAM3_VIDEO_SHORTCUT}: {self.texts['segment_video_with_sam3_text']}",
             f"{self.texts['change_label_hint']}: {self.texts['change_label']}",
             f"E: {self.texts['enrich_taxonomy']}",
             f"Ctrl+O: {self.texts['load_video']}",
@@ -5299,6 +5936,9 @@ class VideoAnnotator(QMainWindow):
 
         if self.sam3_text_thread is not None:
             self.sam3_text_thread.stop()
+        if self.sam3_video_thread is not None and self.sam3_video_thread.isRunning():
+            self.sam3_video_thread.cancel()
+            self.sam3_video_thread.wait()
 
         if self.detection_thread is not None:
             self.detection_thread.stop()
