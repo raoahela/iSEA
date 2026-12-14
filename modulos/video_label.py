@@ -21,7 +21,7 @@ class VideoLabel(QLabel):
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.drawing_enabled = False
-        self.obb_annotation_enabled = False
+        self.obb_annotation_enabled = True
         self.obb_drawing_stage = 0
         self.obb_edge_start = QPointF()
         self.obb_edge_end = QPointF()
@@ -57,6 +57,8 @@ class VideoLabel(QLabel):
 
         # Visual configs
         self.handle_size = 8
+        self.resize_handle_size = 10
+        self._resize_state = None
         self.selection_color = QColor(255, 255, 0, 128)
         self.hover_color = QColor(255, 255, 255, 64)
 
@@ -279,6 +281,112 @@ class VideoLabel(QLabel):
         QTimer.singleShot(0, lambda a=ann: self.label_change_requested.emit(a))
         return True
 
+    @staticmethod
+    def _annotation_frame_points(annotation):
+        points = annotation.get("obb_points")
+        if points and len(points) == 4:
+            return [(float(x), float(y)) for x, y in points]
+        return [
+            (float(annotation["x1"]), float(annotation["y1"])),
+            (float(annotation["x2"]), float(annotation["y1"])),
+            (float(annotation["x2"]), float(annotation["y2"])),
+            (float(annotation["x1"]), float(annotation["y2"])),
+        ]
+
+    def _resize_handle_at(self, pos):
+        video_rect = self.get_video_rect()
+        if not video_rect or not video_rect.contains(pos):
+            return None
+
+        width, height = self._get_displayed_frame_dimensions()
+        if not width or not height:
+            return None
+
+        half_size = self.resize_handle_size // 2
+        for annotation in reversed(self.active_annotations):
+            if annotation.get("type") == "segmentation":
+                continue
+            try:
+                points = self._annotation_frame_points(annotation)
+            except (KeyError, TypeError, ValueError):
+                continue
+
+            for index, (x, y) in enumerate(points):
+                handle_x = video_rect.left() + x * video_rect.width() / width
+                handle_y = video_rect.top() + y * video_rect.height() / height
+                handle_rect = QRect(
+                    int(handle_x) - half_size,
+                    int(handle_y) - half_size,
+                    self.resize_handle_size,
+                    self.resize_handle_size,
+                )
+                if handle_rect.contains(pos):
+                    return annotation, index, points
+        return None
+
+    def _apply_annotation_resize(self, annotation, corner_index, original_points, pos):
+        video_rect = self.get_video_rect()
+        width, height = self._get_displayed_frame_dimensions()
+        if not video_rect or not width or not height:
+            return
+
+        frame_pos = self._widget_to_frame_coords(pos)
+        if frame_pos is None:
+            return
+        dragged = np.array(frame_pos, dtype=float)
+        points = np.asarray(original_points, dtype=float)
+        opposite_index = (corner_index + 2) % 4
+        opposite = points[opposite_index]
+
+        if annotation.get("obb_points"):
+            first_axis = points[(corner_index - 1) % 4] - opposite
+            second_axis = points[(corner_index + 1) % 4] - opposite
+            first_length = np.linalg.norm(first_axis)
+            second_length = np.linalg.norm(second_axis)
+            if first_length == 0 or second_length == 0:
+                return
+
+            first_axis /= first_length
+            second_axis /= second_length
+            delta = dragged - opposite
+            first_size = max(1.0, float(np.dot(delta, first_axis)))
+            second_size = max(1.0, float(np.dot(delta, second_axis)))
+
+            def resized_points(scale):
+                first_edge = first_axis * first_size * scale
+                second_edge = second_axis * second_size * scale
+                result = points.copy()
+                result[opposite_index] = opposite
+                result[(corner_index - 1) % 4] = opposite + first_edge
+                result[(corner_index + 1) % 4] = opposite + second_edge
+                result[corner_index] = opposite + first_edge + second_edge
+                return result
+
+            scale = 1.0
+            resized = resized_points(scale)
+            while (
+                np.any(resized[:, 0] < 0)
+                or np.any(resized[:, 0] > width - 1)
+                or np.any(resized[:, 1] < 0)
+                or np.any(resized[:, 1] > height - 1)
+            ) and scale > 0.01:
+                scale *= 0.9
+                resized = resized_points(scale)
+
+            annotation["obb_points"] = [
+                (float(x), float(y)) for x, y in resized
+            ]
+            points = resized
+        else:
+            updated = points.copy()
+            updated[corner_index] = dragged
+            points = updated
+
+        annotation["x1"] = int(np.clip(np.min(points[:, 0]), 0, width - 1))
+        annotation["y1"] = int(np.clip(np.min(points[:, 1]), 0, height - 1))
+        annotation["x2"] = int(np.clip(np.max(points[:, 0]), 0, width - 1))
+        annotation["y2"] = int(np.clip(np.max(points[:, 1]), 0, height - 1))
+
     def mouseDoubleClickEvent(self, event):
         # Duplo clique troca a label quando nenhuma ferramenta está ativa.
         # (Com ferramenta ativa, use Ctrl+clique.)
@@ -315,6 +423,23 @@ class VideoLabel(QLabel):
                 if ann.get("delete_rect") and ann["delete_rect"].contains(pos):
                     self.remove_annotation(ann)
                     return
+
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self.drawing_enabled
+            and not self.hover_segmentation_enabled
+        ):
+            handle = self._resize_handle_at(pos)
+            if handle:
+                annotation, corner_index, points = handle
+                self._resize_state = {
+                    "annotation": annotation,
+                    "corner_index": corner_index,
+                    "points": points,
+                }
+                self.setCursor(QCursor(Qt.CursorShape.SizeFDiagCursor))
+                event.accept()
+                return
 
         # Modo exemplos visuais (SAM 3): botão esquerdo desenha, direito remove
         if self.exemplar_mode and video_rect and video_rect.contains(pos):
@@ -610,7 +735,19 @@ class VideoLabel(QLabel):
 
         # 3. Modo Anotação Manual
         if self.drawing_enabled:
-            self.setCursor(self.cursor_drawing)
+            if self._resize_state:
+                state = self._resize_state
+                self._apply_annotation_resize(
+                    state["annotation"], state["corner_index"],
+                    state["points"], pos,
+                )
+                self.setCursor(QCursor(Qt.CursorShape.SizeFDiagCursor))
+                self.update()
+                return
+            if self._resize_handle_at(pos):
+                self.setCursor(QCursor(Qt.CursorShape.SizeFDiagCursor))
+            else:
+                self.setCursor(self.cursor_drawing)
             if self.drawing:
                 video_rect = self.get_video_rect()
                 if not video_rect:
@@ -672,6 +809,20 @@ class VideoLabel(QLabel):
             pass
 
     def mouseReleaseEvent(self, event):
+        if self._resize_state:
+            state = self._resize_state
+            self._apply_annotation_resize(
+                state["annotation"], state["corner_index"],
+                state["points"], event.position().toPoint(),
+            )
+            self._resize_state = None
+            self._save_frame_labels_to_disk(
+                state["annotation"].get("frame_number", self.current_frame_num)
+            )
+            self.update()
+            event.accept()
+            return
+
         if self.exemplar_mode and self._exemplar_drawing:
             video_rect = self.get_video_rect()
             self._exemplar_drawing = False
@@ -1047,6 +1198,18 @@ class VideoLabel(QLabel):
                 )
                 painter.drawRect(rect)
 
+            if self.drawing_enabled:
+                for px, py in self._annotation_frame_points(ann):
+                    handle_rect = QRect(
+                        int(video_rect.left() + px * scale_x) - self.resize_handle_size // 2,
+                        int(video_rect.top() + py * scale_y) - self.resize_handle_size // 2,
+                        self.resize_handle_size,
+                        self.resize_handle_size,
+                    )
+                    painter.fillRect(handle_rect, QColor(Qt.GlobalColor.white))
+                    painter.setPen(QPen(color, 2))
+                    painter.drawRect(handle_rect)
+
             font = painter.font()
             font.setPixelSize(20)
             painter.setFont(font)
@@ -1402,12 +1565,16 @@ class VideoLabel(QLabel):
         label_path = labels_dir / f"{img_path.stem}.txt"
         
         lines_bbox = []
-        is_obb = getattr(main_window, "obb_mode", False)
         for ann in bbox_anns:
             cls_name = ann.get("class", "unknown")
             class_id = class_to_id.get(cls_name, hash(cls_name) % 1000)
 
             points = ann.get("obb_points")
+            is_obb = (
+                getattr(main_window, "obb_mode", False)
+                or bool(points)
+                or ann.get("type") == "obb"
+            )
             if is_obb:
                 if not points:
                     x1, y1, x2, y2 = ann["x1"], ann["y1"], ann["x2"], ann["y2"]

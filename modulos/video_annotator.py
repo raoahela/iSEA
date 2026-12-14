@@ -995,7 +995,7 @@ class VideoAnnotator(QMainWindow):
                     raise FileNotFoundError(self.texts["model_not_found"].format(model_path))
 
             self.obb_mode = getattr(self.model, "task", None) == "obb"
-            self.video_label.obb_annotation_enabled = self.obb_mode
+            # A ferramenta de anotação manual permanece OBB em todos os modos.
 
             if self.detection_thread:
                 self.detection_thread.set_model(self.model)
@@ -1624,6 +1624,10 @@ class VideoAnnotator(QMainWindow):
 
     def enable_manual_annotation(self):
         """Ativa/desativa modo de anotação manual (bounding boxes)."""
+        # A anotação manual padrão é sempre OBB. Dataset/modelo de detecção não
+        # devem alterar o formato usado para desenhar novas caixas.
+        self.video_label.obb_annotation_enabled = True
+
         # Só permite ATIVAR a anotação manual se houver mídia carregada
         if not self.video_label.drawing_enabled and not self._has_media_loaded():
             self.annotate_button.setStyleSheet(self._get_button_style())
@@ -1657,10 +1661,7 @@ class VideoAnnotator(QMainWindow):
                     return
             self.annotate_button.setStyleSheet(ACTIVE_BTN_STYLE)
             self.set_status_message("manual_annotation_on")
-            instruction_key = (
-                "obb_annotation_help" if self.obb_mode else "bbox_annotation_help"
-            )
-            self._show_annotation_instructions(instruction_key)
+            self._show_annotation_instructions("obb_annotation_help")
         else:
             self.annotate_button.setStyleSheet(self._get_button_style())
             self.set_status_message("manual_annotation_off")
@@ -2329,6 +2330,11 @@ class VideoAnnotator(QMainWindow):
             if ann.get("type") in ("manual", "obb")
             and all(key in ann for key in ["x1", "y1", "x2", "y2", "class"])
         ]
+        export_obb_mode = (
+            any(ann.get("obb_points") or ann.get("type") == "obb"
+                for ann in manual_annotations)
+            if manual_annotations else self.obb_mode
+        )
 
         # Agrupa anotações por frame
         frames_dict = defaultdict(list)
@@ -2405,7 +2411,8 @@ class VideoAnnotator(QMainWindow):
                 # Só cria .txt se houver anotações para este frame
                 if frame_num in frames_dict and frames_dict[frame_num]:
                     new_lines = self._generate_yolo_labels(
-                        frames_dict[frame_num], frame.shape[1], frame.shape[0], class_to_id
+                        frames_dict[frame_num], frame.shape[1], frame.shape[0],
+                        class_to_id, obb_mode=export_obb_mode
                     )
                     with open(label_path, 'w') as f:
                         for line in sorted(new_lines):
@@ -2414,7 +2421,10 @@ class VideoAnnotator(QMainWindow):
                 processed += 1
 
             progress.close()
-            self._write_dataset_yaml(yaml_path, output_path, class_to_id)
+            self._write_dataset_yaml(
+                yaml_path, output_path, class_to_id,
+                task="obb" if export_obb_mode else "detect",
+            )
             self._show_export_summary(images_dir, labels_dir, len(manual_annotations), processed, list(class_to_id.keys()), output_dir)
 
         except Exception as e:
@@ -2493,14 +2503,16 @@ class VideoAnnotator(QMainWindow):
             label_name = Path(img_name).stem + ".txt"
             return frame, img_name, split, labels_dir / split / label_name
 
-    def _generate_yolo_labels(self, annotations, w, h, class_to_id):
+    def _generate_yolo_labels(self, annotations, w, h, class_to_id, obb_mode=None):
         """Generate YOLO OBB or axis-aligned labels from annotations."""
+        if obb_mode is None:
+            obb_mode = self.obb_mode
         lines = set()
         for ann in annotations:
             try:
                 class_id = class_to_id[ann["class"]]
                 obb_points = ann.get("obb_points")
-                if self.obb_mode:
+                if obb_mode:
                     if not obb_points:
                         obb_points = [
                             (ann["x1"], ann["y1"]),
@@ -2617,7 +2629,6 @@ class VideoAnnotator(QMainWindow):
                 inferred_obb_mode = self._infer_obb_dataset_mode(labels_dir)
                 if inferred_obb_mode is not None:
                     self.obb_mode = inferred_obb_mode
-            self.video_label.obb_annotation_enabled = self.obb_mode
 
             image_files.sort(key=lambda x: x[0].name)
             classes, class_id_map = self._load_classes_from_yaml_or_labels(dataset_path, labels_dir)
@@ -3000,7 +3011,6 @@ class VideoAnnotator(QMainWindow):
                     dataset_config = yaml.safe_load(f) or {}
                 if dataset_config.get("task") in ("obb", "detect"):
                     self.obb_mode = dataset_config["task"] == "obb"
-                    self.video_label.obb_annotation_enabled = self.obb_mode
 
             models_dir = os.path.join(os.getcwd(), "modelos")
             os.makedirs(models_dir, exist_ok=True)
@@ -5239,6 +5249,8 @@ class VideoAnnotator(QMainWindow):
         shortcuts = [
             f"{self.texts['space']}: {self.texts['pause']}",
             f"Setas: {self.texts['navigate_frames']}",
+            f"Enter: {self.texts.get('confirm', 'Confirm')}",
+            f"Esc: {self.texts['cancel']}",
             f"D: {self.texts['detect_frame']}",
             f"T: {self.texts['toggle_detection']}",
             f"M: {self.texts['annotate_manual']}",
@@ -5255,12 +5267,30 @@ class VideoAnnotator(QMainWindow):
             f"Ctrl+S: {self.texts['save_annotations']}",
             f"Ctrl+R: {self.texts['start_recording']}",
             f"Ctrl+Shift+R: {self.texts['stop_recording']}",
+            f"Ctrl+Shift+H: {self.texts['process_video_headless']}",
             f"Ctrl+Q: {self.texts['exit']}",
             f"Ctrl+L: {self.texts['load_annotations']}",
             f"Ctrl+H: {self.texts['history_show']}",
             f"Ctrl+T: {self.texts['taxon_show']}",
+            f"Ctrl+F: {self.texts['seafloor_classify_frame']}",
             f"F1: {self.texts['shortcuts']}"
         ]
+        seafloor_classes = []
+        if self.seafloor_classifier:
+            seafloor_classes = self.seafloor_classifier.list_all_classes()
+        else:
+            seafloor_classes = [
+                {"shortcut": key, "name": name}
+                for key, name in SEAFLOOR_SHORTCUTS.items()
+            ]
+        shortcuts.append("")
+        shortcuts.append(self.texts.get("quick_classification", "Quick Classification (during video)"))
+        shortcuts.extend(
+            f"{cls['shortcut']}: {cls['name']}"
+            for cls in seafloor_classes
+        )
+        stop_label = self.texts['stop_annotation'].replace(" (Shift+S)", "")
+        shortcuts.append(f"Shift+S: {stop_label}")
         QMessageBox.information(self, self.texts["shortcuts"], "\n".join(shortcuts))
 
     def show_about(self):

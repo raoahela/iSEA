@@ -99,7 +99,8 @@ python main.py
 #### **Manual Bounding Boxes**
 - Press `M` to enable manual annotation mode
 - Select class from **Taxon Grid** (`Ctrl+T` to show/hide)
-- Click and drag on video to draw bounding boxes
+- Click and drag to set the first edge, then move and click again to set the box width
+- While annotation mode is active, drag a corner handle to resize an existing box; OBBs keep their rotation
 
 #### **Seafloor Classification**
 Real-time classification during video playback:
@@ -173,14 +174,21 @@ Real-time classification during video playback:
 | `Ctrl+H` | Show/hide detection history |
 | `Ctrl+T` | Show/hide taxon grid |
 | `Ctrl+Q` | Exit application |
+| `Ctrl+Shift+H` | Process video in fast/headless mode |
 | `D` | Detect objects (single frame) |
 | `T` | Toggle continuous detection |
 | `M` | Toggle manual annotation mode |
 | `A` | Toggle SAM 2 hover segmentation |
+| `Shift+A` | Segment with SAM 3 text prompt |
+| `Ctrl+Shift+A` | Toggle SAM 3 exemplar segmentation |
+| `Ctrl+Alt+A` | Segment video with SAM 3 text prompt |
+| `Enter` | Confirm segmentation |
+| `Esc` | Cancel segmentation or OBB drawing |
 | `E` | Open taxonomy enrichment dialog |
 | `S` | Seafloor: Sediment |
 | `F` | Seafloor: Coral_Fragment |
 | `R` | Seafloor: Coral_Reef |
+| `1`–`0` | Seafloor: custom categories |
 | `Shift+S` | Stop seafloor annotation |
 | `Ctrl+F` | Classify current frame (seafloor) |
 | `F1` | Show shortcuts help |
