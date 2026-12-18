@@ -191,6 +191,7 @@ class VideoAnnotator(QMainWindow):
         self.model_path = None
         self.obb_mode = True
         self.custom_classes = []
+        self.dataset_taxons = None
         self.continuous_detection = False
         self.annotations = []
         self.all_detections = []
@@ -859,6 +860,14 @@ class VideoAnnotator(QMainWindow):
             act.triggered.connect(callback)
             annotation_menu.addAction(act)
 
+        undo_sam_point = QAction(
+            self.texts.get("undo_sam_point", "Desfazer ultimo ponto SAM"),
+            self,
+        )
+        undo_sam_point.setShortcut(QKeySequence("Ctrl+Z"))
+        undo_sam_point.triggered.connect(self.video_label.undo_sam_prompt_point)
+        annotation_menu.addAction(undo_sam_point)
+
         self.sam3_text_action = QAction(
             self.texts["segment_with_sam3_text"], self
         )
@@ -1026,10 +1035,13 @@ class VideoAnnotator(QMainWindow):
         if self.taxon_grid is None:
             return
         self.taxon_grid.clear()
-        new_classes = []
-        if self.model:
-            new_classes = list(self.model.names.values())
-        new_classes += [c for c in self.custom_classes if c not in new_classes]
+        if self.dataset_taxons is not None:
+            new_classes = list(self.dataset_taxons)
+        else:
+            new_classes = []
+            if self.model:
+                new_classes = list(self.model.names.values())
+            new_classes += [c for c in self.custom_classes if c not in new_classes]
         self.taxon_grid.populate(new_classes)
         self.taxon_grid.set_dark_mode(self._is_dark_mode())
 
@@ -1053,12 +1065,9 @@ class VideoAnnotator(QMainWindow):
             else:
                 raise ValueError("Invalid 'names' format in YAML")
 
-            if self.taxon_grid:
-                self.taxon_grid.clear()
-                for class_name in class_names:
-                    self.taxon_grid.add_taxon(class_name)
-
+            self.dataset_taxons = class_names
             self.current_dataset_yaml = yaml_path
+            self.refresh_taxon_grid()
             self.status_label.setText(self.texts.get("taxons_loaded_format", "Taxons loaded: {} classes from {}").format(len(class_names), os.path.basename(yaml_path)))
             QMessageBox.information(self, self.texts.get("success_title", "Success"), self.texts.get("dataset_import_success", "Imported {} images\nClasses: {}\nAnnotations: {}").format(len(class_names), '', ''))
 
@@ -1158,11 +1167,13 @@ class VideoAnnotator(QMainWindow):
         self.detections_dock.all_detections.clear()
         self.dataset_mode = False
         self.video_label.dataset_mode = False
+        self.dataset_taxons = None
         self.video_label.frame_annotations = {}
         self.video_label.active_annotations = []
         self.video_label.segmentation_annotations = []
         self.all_detections = []
         self.annotations = []
+        self.refresh_taxon_grid()
 
     def start_video(self, file_path):
         """Inicializa reprodução de vídeo a partir do arquivo."""
@@ -2262,6 +2273,8 @@ class VideoAnnotator(QMainWindow):
 
     def _setup_dataset_mode(self):
         """Configura o estado para modo dataset."""
+        self.dataset_taxons = None
+        self.refresh_taxon_grid()
         first_path = self.dataset_frames[0][0]
         self.start_video(first_path)
         self.current_frame_num = 0
@@ -2928,6 +2941,7 @@ class VideoAnnotator(QMainWindow):
 
         # 5) classes e grid
         self.custom_classes = classes
+        self.dataset_taxons = classes
         self.refresh_taxon_grid()
 
         # 6) dock de detecções
@@ -3652,6 +3666,7 @@ class VideoAnnotator(QMainWindow):
         dialog = QProgressDialog(
             self.texts["sam3_video_progress"].format(prompt_label),
             self.texts["cancel"], 0, 0, self)
+        style_progress_dialog(dialog)
         dialog.setWindowTitle(self.texts["sam3_video_title"])
         dialog.setWindowModality(Qt.WindowModality.WindowModal)
         dialog.setMinimumDuration(0)
@@ -5688,11 +5703,9 @@ class VideoAnnotator(QMainWindow):
         self.detections_dock.all_detections = self.all_detections.copy()
         self.detections_dock.apply_filters()
 
-        # Atualizar taxon grid
-        if class_names and self.taxon_grid:
-            self.taxon_grid.clear()
-            for cls in class_names:
-                self.taxon_grid.add_taxon(cls)
+        # Atualizar taxon grid com as classes deste dataset, sem misturar as do modelo.
+        self.dataset_taxons = class_names
+        self.refresh_taxon_grid()
 
         # Carregar primeiro frame
         self.load_dataset_frame(0)
@@ -5903,10 +5916,8 @@ class VideoAnnotator(QMainWindow):
 
         # Atualizar taxon grid com classes detectadas
         detected_classes = sorted(set(d["class"] for d in all_detections))
-        if self.taxon_grid:
-            self.taxon_grid.clear()
-            for cls in detected_classes:
-                self.taxon_grid.add_taxon(cls)
+        self.dataset_taxons = detected_classes
+        self.refresh_taxon_grid()
 
         # Carregar primeiro frame
         self.load_dataset_frame(0)

@@ -543,8 +543,40 @@ class VideoLabel(QLabel):
                 self._clear_preview()
                 event.accept()
                 return
+            elif (
+                event.key() == Qt.Key.Key_Z
+                and event.modifiers() & Qt.KeyboardModifier.ControlModifier
+            ):
+                self.undo_sam_prompt_point()
+                event.accept()
+                return
 
         super().keyPressEvent(event)
+
+    def undo_sam_prompt_point(self):
+        """Remove o ultimo ponto de refinamento do SAM."""
+        if not self.hover_segmentation_enabled or not self.sam_refinement_points:
+            return False
+
+        if self.sam_refinement_frame != self.current_frame_num:
+            self._clear_preview()
+            return False
+
+        self.sam_refinement_points.pop()
+
+        if not self.sam_refinement_points:
+            self.preview_mask = None
+            self.preview_active = False
+            self.last_hover_pos = None
+            self.sam_refinement_frame = None
+            self.hover_cleared.emit()
+        else:
+            self.sam_prompt_points_changed.emit(
+                self.sam_refinement_points.copy(), self.current_frame_num
+            )
+
+        self.update()
+        return True
 
     def _confirm_preview_mask(self):
         main_window = self.window()
